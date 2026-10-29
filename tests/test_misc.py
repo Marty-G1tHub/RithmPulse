@@ -23,14 +23,14 @@ def test_sntp_rejects_short_packet():
 
 
 def test_version_single_source():
-    version = (ROOT / "VERSION.txt").read_text().strip()
+    version = (ROOT / "VERSION.txt").read_text(encoding="utf-8").strip()
     assert re.fullmatch(r"\d+\.\d+\.\d+\.\d+", version)
     import version as v
 
     assert v.VERSION == version
-    csproj = (ROOT / "probe" / "LiveProbe" / "LiveProbe.csproj").read_text()
+    csproj = (ROOT / "probe" / "LiveProbe" / "LiveProbe.csproj").read_text(encoding="utf-8")
     assert "VERSION.txt" in csproj and not re.search(r"<Version>\d", csproj)
-    src = (ROOT / "src" / "watch.py").read_text()
+    src = (ROOT / "src" / "watch.py").read_text(encoding="utf-8")
     assert not re.search(r'VERSION\s*=\s*"\d', src)
 
 
@@ -41,7 +41,7 @@ def test_generated_version_resource(tmp_path):
     out = tmp_path / "fvi.txt"
     subprocess.run([sys.executable, str(ROOT / "tools" / "gen_version_info.py"), str(out)], check=True)
     text = out.read_text(encoding="utf-8")
-    version = (ROOT / "VERSION.txt").read_text().strip()
+    version = (ROOT / "VERSION.txt").read_text(encoding="utf-8").strip()
     assert f"filevers=({version.replace('.', ', ')})" in text
     assert f"u'ProductVersion', u'{version}'" in text
     assert "u'ProductName', u'RithmPulse'" in text and "u'FileDescription', u'RithmPulse'" in text
