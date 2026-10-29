@@ -1,0 +1,132 @@
+import os
+import time
+from datetime import datetime
+
+import parse
+from collector import Collector
+from conftest import alert, login_block
+
+
+class Clock:
+    def __init__(self):
+        self.t = 1000.0
+
+    def __call__(self):
+        return self.t
+
+
+def make(tree, clock=None, now=None):
+    return Collector(tree.rlog, tree.app, tree.live, clock=clock or Clock(), now=now or datetime.now)
+
+
+def write_live(path, market, state="ok", seq=1, age=0, orders=""):
+    path.write_text(f"2026-01-05 12:00:00.000\t{market}\t{orders}\t{state}\t{seq}\t{age}\n")
+
+
+def test_empty_tree(tree):
+    snap = make(tree).poll()
+    assert snap["source"] == "" and snap["median"] is None
+    assert parse.overall(snap["plants"]) == ("等待日志", "muted")
+
+
+def test_latest_session_and_rotation(tree):  # G8
+    old = tree.rlog / "rlogs_20260104090000.000"
+    old.write_text(alert("MarketData", "LoginFailed", "old"))
+    os.utime(old, (time.time() - 86400, time.time() - 86400))
+    first = tree.rlog / "rlogs_20260105090000.000"
+    first.write_text(login_block())
+    col = make(tree)
+    snap = col.poll()
+    assert snap["source"] == first.name
+    assert parse.overall(snap["plants"]) == ("已连接", "ok")
+    assert snap["latency_started"].startswith("2026-01-05")
+    second = tree.rlog / "rlogs_20260105090000.001"
+    second.write_text(alert("MarketData", "ConnectionBroken", "reset", "2026-01-05 11:00:00"))
+    os.utime(tree.rlog, None)
+    st = tree.rlog.stat()
+    os.utime(tree.rlog, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000))
+    snap = col.poll()
+    assert snap["source"] == second.name
+    assert snap["plants"]["Market Data"]["code"] == "ConnectionBroken"
+    assert snap["plants"]["PnL"]["code"] == "LoginComplete"  # 前一份文件里的状态还在
+
+
+def test_snapshot_is_independent_copy(tree):  # G4
+    (tree.rlog / "rlogs_20260105090000.000").write_text(login_block())
+    col = make(tree)
+    a = col.poll()
+    a["plants"]["PnL"]["code"] = "tampered"
+    b = col.poll()
+    assert b["plants"]["PnL"]["code"] == "LoginComplete"
+    assert a is not b
+
+
+def test_app_log_across_midnight_and_age(tree):  # G12
+    (tree.rlog / "rlogs_20260105230000.000").write_text(login_block())
+    (tree.app / "app_20260105.log").write_text(
+        "2026-01-05 23:00:05 INFO Server: Rithmic Paper Trading. Chicago Area\n"
+        "2026-01-05 23:30:00 WARN market data latency: median 300 ms, peak 800 ms\n"
+    )
+    (tree.app / "app_20260106.log").write_text("2026-01-06 00:10:00 INFO nothing\n")
+    (tree.app / "app_20260101.log").write_text("2026-01-01 10:00:00 Server: Rithmic 01. Europe\n")
+    now = datetime(2026, 1, 6, 0, 0, 0)
+    snap = make(tree, now=lambda: now).poll()
+    assert snap["region"] == "Chicago Area"
+    assert snap["median"] == 300 and snap["latency_source"] == "log"
+    assert snap["latency_age"] == 1800 and snap["latency_stale"] is True
+
+
+def test_live_used_only_while_sequence_moves(tree):  # P4 / G1
+    (tree.rlog / "rlogs_20260105090000.000").write_text(login_block())
+    clock = Clock()
+    col = make(tree, clock)
+    write_live(tree.live, 120, seq=1)
+    snap = col.poll()
+    assert snap["latency_source"] == "live" and snap["median"] == 120
+    clock.t += 20  # 序号 20 秒没动：探针死了
+    assert col.poll()["latency_source"] != "live"
+    write_live(tree.live, 130, seq=2)
+    assert col.poll()["median"] == 130
+
+
+def test_stale_or_zero_value_not_used(tree):  # S2
+    (tree.rlog / "rlogs_20260105090000.000").write_text(login_block())
+    clock = Clock()
+    col = make(tree, clock)
+    write_live(tree.live, 120, state="stale", seq=1, age=90_000)
+    snap = col.poll()
+    assert snap["latency_source"] != "live" and snap["probe_state"] == "stale"
+    write_live(tree.live, 0, state="zero", seq=2)
+    assert col.poll()["latency_source"] != "live"
+
+
+def test_live_ignored_when_market_data_closed(tree):  # S2
+    text = login_block() + alert("MarketData", "ConnectionClosed", stamp="2026-01-05 10:00:00")
+    (tree.rlog / "rlogs_20260105090000.000").write_text(text)
+    col = make(tree)
+    write_live(tree.live, 120, seq=1)
+    snap = col.poll()
+    assert snap["latency_source"] != "live"
+    assert "行情连接已断开" in snap["probe_note"]
+
+
+def test_old_live_file_not_trusted_on_first_sight(tree):
+    write_live(tree.live, 120, seq=5)
+    old = time.time() - 600
+    os.utime(tree.live, (old, old))
+    assert make(tree).poll()["latency_source"] != "live"
+
+
+def test_rolling_stats(tree):  # P6
+    (tree.rlog / "rlogs_20260105090000.000").write_text(login_block())
+    clock = Clock()
+    col = make(tree, clock)
+    for seq, value in enumerate([10, 20, 30, 40, 50, 60, 70, 80, 90, 100], start=1):
+        write_live(tree.live, value, seq=seq)
+        clock.t += 1
+        snap = col.poll()
+    assert snap["stats"]["max"] == 100 and snap["stats"]["n"] == 10
+    assert snap["stats"]["p50"] in (50, 60) and snap["stats"]["p95"] >= 90
+    clock.t += 400
+    write_live(tree.live, 5, seq=99)
+    assert col.poll()["stats"] is None  # 旧样本滑出 5 分钟窗口

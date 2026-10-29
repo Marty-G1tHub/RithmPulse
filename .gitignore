@@ -1,0 +1,22 @@
+# 构建产物
+build/
+dist/
+releases/
+hooks/
+probe/**/bin/
+probe/**/obj/
+*.spec
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+# 编辑器 / 系统
+.vs/
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
+# 运行时文件（不应进仓库）
+*.log
+ATASX-*.txt

@@ -1,0 +1,103 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Version
+        id: ver
+        run: |
+          $ver = (Get-Content VERSION.txt -Raw).Trim()
+          if ($ver -notmatch '^\d+\.\d+\.\d+\.\d+$') { throw "VERSION.txt must be a.b.c.d, got '$ver'" }
+          $parts = $ver.Split('.')
+          $tag = "v$($parts[0]).$($parts[1]).$($parts[2])"
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne $tag) {
+            throw "tag $env:GITHUB_REF_NAME does not match VERSION.txt ($ver -> $tag)"
+          }
+          "version=$ver" >> $env:GITHUB_OUTPUT
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "exe=RithmPulse-$ver.exe" >> $env:GITHUB_OUTPUT
+
+      - name: Install Python tools
+        run: python -m pip install -r requirements-build.txt
+
+      - name: Tests
+        run: python -m pytest -q tests -rs
+
+      - name: Build (LiveProbe + PyInstaller onefile)
+        shell: cmd
+        run: call build.bat noarchive
+
+      - name: Check exe
+        run: |
+          $exe = "dist\RithmPulse.exe"
+          $vi = [Diagnostics.FileVersionInfo]::GetVersionInfo((Resolve-Path $exe))
+          if ($vi.FileVersion -ne '${{ steps.ver.outputs.version }}') { throw "FileVersion $($vi.FileVersion)" }
+          $probe = [Diagnostics.FileVersionInfo]::GetVersionInfo((Resolve-Path hooks\LiveProbe.exe))
+          if ($probe.FileVersion -ne '${{ steps.ver.outputs.version }}') { throw "LiveProbe FileVersion $($probe.FileVersion)" }
+          $list = pyi-archive_viewer -l -r $exe | Out-String
+          foreach ($need in 'hooks\LiveProbe.exe', 'hooks/LiveProbe.exe', 'VERSION.txt', 'app.ico') {
+            if ($list -match [regex]::Escape($need)) { Write-Host "bundled: $need" }
+          }
+          if ($list -notmatch 'LiveProbe\.exe') { throw "LiveProbe.exe not bundled" }
+          if ($list -notmatch 'VERSION\.txt') { throw "VERSION.txt not bundled" }
+          $p = Start-Process -FilePath $exe -ArgumentList '--version' -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "--version exit code $($p.ExitCode)" }
+
+      - name: Package
+        id: pkg
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          $name = '${{ steps.ver.outputs.exe }}'
+          Copy-Item dist\RithmPulse.exe "out\$name"
+          $hash = (Get-FileHash -Algorithm SHA256 "out\$name").Hash.ToLower()
+          $size = (Get-Item "out\$name").Length
+          "$hash  $name" | Set-Content -Encoding ascii out\SHA256.txt
+          Get-Content out\SHA256.txt
+          "size=$size" >> $env:GITHUB_OUTPUT
+          "sha256=$hash" >> $env:GITHUB_OUTPUT
+          "### $name`n`n- size: $size bytes`n- SHA256: ``$hash``" >> $env:GITHUB_STEP_SUMMARY
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: RithmPulse-${{ steps.ver.outputs.version }}
+          path: out/*
+          if-no-files-found: error
+
+      - name: Upload to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $tag = '${{ steps.ver.outputs.tag }}'
+          gh release view $tag *> $null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag --title "RithmPulse $tag" --notes "见 CHANGELOG.md" --verify-tag
+            if ($LASTEXITCODE -ne 0) { throw "release create failed" }
+          }
+          gh release upload $tag "out\${{ steps.ver.outputs.exe }}" out\SHA256.txt --clobber
+          if ($LASTEXITCODE -ne 0) { throw "release upload failed" }

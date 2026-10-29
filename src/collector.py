@@ -1,0 +1,294 @@
+"""把 rlog、app 日志和 live 文件合成一个快照。只在读取线程里调用。
+
+每个文件一个 LogTail，只读新追加的行（S1/P2）。快照每次深拷贝后交出去，
+界面线程拿到的对象不会再被改（G4）。所有“多久以前”都用单调时钟（P4）。
+"""
+from __future__ import annotations
+
+import copy
+import os
+import tempfile
+import time
+from collections import deque
+from datetime import datetime
+from pathlib import Path
+
+import parse
+from logtail import LogTail
+
+LIVE_NAME = "ATASX-rithmic-live.txt"  # 与 LiveProbe 约定的兼容名，不随更名改动
+LIVE_ALIVE_SEC = 8.0
+LIVE_STALE_MS = 60_000
+LOG_STALE_SEC = 300
+HISTORY_SEC = 300.0
+MAX_APP_FILES = 7
+
+
+def default_rlog_dir() -> Path:
+    return Path(os.environ.get("APPDATA", "")) / "ATAS X" / "Connectors" / "Rithmic"
+
+
+def default_app_dir() -> Path:
+    return Path(os.environ.get("APPDATA", "")) / "ATAS X" / "Logs"
+
+
+def default_live_path() -> Path:
+    return Path(os.environ.get("TEMP") or tempfile.gettempdir()) / LIVE_NAME
+
+
+def _created(path: Path) -> float | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    created = getattr(st, "st_birthtime", None)
+    if created is None and os.name == "nt":
+        created = st.st_ctime
+    return created
+
+
+class RlogWatcher:
+    """当前会话的 rlog（含轮转出来的 .001、.002……，G8）。"""
+
+    def __init__(self, folder: Path) -> None:
+        self.folder = folder
+        self._dir_sig: int | None = None
+        self._files: list[Path] = []
+        self.session_key = ""
+        self.session_start: datetime | None = None
+        self.state = parse.RlogState()
+        self._tails: dict[Path, LogTail] = {}
+
+    def _scan_dir(self) -> None:
+        try:
+            sig = self.folder.stat().st_mtime_ns
+        except OSError:
+            self._dir_sig, self._files = None, []
+            return
+        if sig == self._dir_sig:
+            return
+        self._dir_sig = sig
+        sessions: dict[str, list[tuple[int, Path]]] = {}
+        try:
+            entries = list(os.scandir(self.folder))
+        except OSError:
+            entries = []
+        mtimes: dict[str, float] = {}
+        for entry in entries:
+            key = parse.rlog_session_key(entry.name)
+            if not key or not entry.is_file():
+                continue
+            sessions.setdefault(key[0], []).append((key[1], Path(entry.path)))
+            try:
+                mtimes[key[0]] = max(mtimes.get(key[0], 0.0), entry.stat().st_mtime)
+            except OSError:
+                pass
+        if not sessions:
+            self._files = []
+            return
+        latest = max(sessions, key=lambda k: (mtimes.get(k, 0.0), k))
+        self._files = [p for _, p in sorted(sessions[latest])]
+        if latest != self.session_key:
+            self.session_key = latest
+            self.session_start = parse.session_start(self._files[0].name, _created(self._files[0]))
+            self._reset()
+
+    def _reset(self) -> None:
+        self.state = parse.RlogState()
+        self._tails = {}
+
+    def poll(self) -> None:
+        self._scan_dir()
+        for _ in range(2):
+            restart = False
+            for path in self._files:
+                tail = self._tails.setdefault(path, LogTail(path))
+                lines, reset = tail.read_new()
+                if reset:
+                    self._reset()
+                    restart = True
+                    break
+                for line in lines:
+                    self.state.feed(line)
+            if not restart:
+                return
+
+    @property
+    def source(self) -> str:
+        return self._files[-1].name if self._files else ""
+
+
+class AppWatcher:
+    """ATAS app_YYYYMMDD.log，从会话当天起的几份（会话可能跨零点）。"""
+
+    def __init__(self, folder: Path) -> None:
+        self.folder = folder
+        self._dir_sig: int | None = None
+        self._names: list[str] = []
+        self.not_before: datetime | None = None
+        self._states: dict[Path, parse.AppState] = {}
+        self._tails: dict[Path, LogTail] = {}
+
+    def set_session(self, start: datetime | None) -> None:
+        if start != self.not_before:
+            self.not_before = start
+            self._states = {}
+            self._tails = {}
+
+    def _scan_dir(self) -> list[Path]:
+        try:
+            sig = self.folder.stat().st_mtime_ns
+        except OSError:
+            return []
+        if sig != self._dir_sig:  # 目录没变就不重新枚举（P3）
+            self._dir_sig = sig
+            try:
+                self._names = sorted(
+                    e.name for e in os.scandir(self.folder) if e.name.startswith("app_") and e.name.endswith(".log")
+                )
+            except OSError:
+                self._names = []
+        names = self._names
+        if self.not_before is not None:
+            day = self.not_before.strftime("%Y%m%d")
+            names = [n for n in names if n[4:-4] >= day]
+        return [self.folder / n for n in names[-MAX_APP_FILES:]]
+
+    def poll(self) -> dict:
+        files = self._scan_dir()
+        for path in files:
+            tail = self._tails.setdefault(path, LogTail(path))
+            lines, reset = tail.read_new()
+            if reset or path not in self._states:
+                self._states[path] = parse.AppState(self.not_before)
+            state = self._states[path]
+            for line in lines:
+                state.feed(line)
+        merged = {"region": "", "median": None, "peak": None, "normal": False, "latency_stamp": None}
+        for path in files:  # 文件名按日期升序，后面的覆盖前面的
+            got = self._states[path].to_dict()
+            if got["region"]:
+                merged["region"] = got["region"]
+            if got["latency_stamp"] is not None and (
+                merged["latency_stamp"] is None or got["latency_stamp"] >= merged["latency_stamp"]
+            ):
+                for key in ("median", "peak", "normal", "latency_stamp"):
+                    merged[key] = got[key]
+        return merged
+
+
+class LiveWatcher:
+    """LiveProbe 的输出。以序号是否在走判断探针是否活着，不看墙上时钟（P4）。"""
+
+    def __init__(self, path: Path, clock=time.monotonic) -> None:
+        self.path = path
+        self.clock = clock
+        self._seq: int | None = None
+        self._seq_at = 0.0
+        self.history: deque = deque()
+
+    def poll(self) -> dict | None:
+        try:
+            with open(self.path, "r", encoding="utf-8", errors="replace") as handle:
+                text = handle.read(4096)
+            mtime = self.path.stat().st_mtime
+        except OSError:
+            return None
+        live = parse.parse_live_text(text)
+        if live is None:
+            return None
+        now = self.clock()
+        if live["seq"] != self._seq:
+            first = self._seq is None
+            self._seq = live["seq"]
+            if first and time.time() - mtime > LIVE_ALIVE_SEC:
+                self._seq_at = now - LIVE_ALIVE_SEC - 1
+            else:
+                self._seq_at = now
+                if self._usable(live):
+                    self.history.append((now, live["market"]))
+        while self.history and now - self.history[0][0] > HISTORY_SEC:
+            self.history.popleft()
+        live["alive"] = now - self._seq_at <= LIVE_ALIVE_SEC
+        live["ok"] = live["alive"] and self._usable(live)
+        return live
+
+    @staticmethod
+    def _usable(live: dict) -> bool:
+        if live["state"] != "ok" or not live["market"] or live["market"] <= 0:
+            return False
+        age = live["changed_age_ms"]
+        return age is not None and age <= LIVE_STALE_MS
+
+    def stats(self) -> dict | None:
+        values = [v for _, v in self.history]
+        if len(values) < 5:
+            return None
+        return {
+            "p50": parse.percentile(values, 0.50),
+            "p95": parse.percentile(values, 0.95),
+            "max": max(values),
+            "n": len(values),
+        }
+
+
+PROBE_STATE_NOTE = {
+    "stale": "内存里的延迟一分钟没变，可能读到了旧对象，正在重新查找",
+    "zero": "适配器读数为 0",
+    "scanning": "正在扫描 ATAS 内存",
+    "no_atas": "ATAS 未运行",
+    "access_denied": "无法读取 ATAS 进程（权限不足，ATAS 可能以管理员身份运行）",
+    "not_found": "没有找到延迟对象",
+    "error": "探针出错，详见 ATASX-liveprobe.log",
+}
+
+
+class Collector:
+    def __init__(self, rlog_dir=None, app_dir=None, live_path=None, clock=time.monotonic, now=datetime.now) -> None:
+        self.rlog = RlogWatcher(Path(rlog_dir) if rlog_dir else default_rlog_dir())
+        self.app = AppWatcher(Path(app_dir) if app_dir else default_app_dir())
+        self.live = LiveWatcher(Path(live_path) if live_path else default_live_path(), clock)
+        self.now = now
+
+    def poll(self) -> dict:
+        self.rlog.poll()
+        self.app.set_session(self.rlog.session_start)
+        app = self.app.poll()
+        live = self.live.poll()
+        now = self.now()
+        snap = self.rlog.state.to_dict()
+        plants = snap["plants"]
+        snap["region"] = app["region"]
+        snap["peak"] = None
+        snap["normal"] = False
+        use_live = bool(live and live["ok"]) and not parse.market_down(plants)
+        if use_live:
+            snap["median"] = live["market"]
+            snap["orders"] = live["orders"] if live["orders"] and live["orders"] > 0 else None
+            snap["latency_at"] = live["stamp"][11:19]
+            snap["latency_source"] = "live"
+            snap["latency_age"] = None
+            snap["latency_stale"] = False
+        else:
+            snap["median"] = app["median"]
+            snap["orders"] = None
+            snap["peak"] = app["peak"]
+            snap["normal"] = app["normal"]
+            stamp = app["latency_stamp"]
+            snap["latency_at"] = stamp.strftime("%H:%M:%S") if stamp else ""
+            snap["latency_source"] = "log" if app["median"] is not None else ""
+            age = (now - stamp).total_seconds() if stamp else None
+            snap["latency_age"] = age
+            snap["latency_stale"] = age is not None and age > LOG_STALE_SEC
+        snap["stats"] = self.live.stats()
+        probe_state = live["state"] if live and live["alive"] else ""
+        note = PROBE_STATE_NOTE.get(probe_state, "")
+        if live and live["ok"] and parse.market_down(plants):
+            note = "行情连接已断开，不采用内存读数"
+        snap["probe_state"] = probe_state
+        snap["probe_note"] = note
+        start = self.rlog.session_start
+        snap["latency_started"] = start.strftime(parse.STAMP_FMT) if start else ""
+        snap["source"] = self.rlog.source
+        snap["when"] = now.strftime("%H:%M:%S")
+        return copy.deepcopy(snap)
