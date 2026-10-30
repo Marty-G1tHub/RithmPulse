@@ -15,6 +15,9 @@ using System.Text;
 /// - --parent PID：监视器退出，探针跟着退出（G9）。--pid 指定的进程退出，探针也退出（G15）。
 /// - OpenProcess 失败记录错误码并退避，权限不足写 access_denied（G10）。
 /// - 所有间隔都用 Environment.TickCount64，不受系统改时间影响（P4）。
+///
+/// 1.0.3：ATAS 版本对不上（没有 CLR、找不到类型、延迟字段认不出）时写 incompatible，
+/// 不再和“暂时没找到对象”的 not_found 混在一起。行格式不变，仍是 6 个字段。
 /// </summary>
 internal static class Program
 {
@@ -143,7 +146,7 @@ internal static class Program
             if (!TrySample(handle, slots, tracker, out var sample))
             {
                 failed++;
-                WriteState("not_found");
+                WriteState(slots.Count == 0 && Finder.Incompatible ? "incompatible" : "not_found");
                 if (failed < 3 || now < nextScan)
                 {
                     Thread.Sleep(1000);

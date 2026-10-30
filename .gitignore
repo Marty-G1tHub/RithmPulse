@@ -20,3 +20,4 @@ Thumbs.db
 # 运行时文件（不应进仓库）
 *.log
 ATASX-*.txt
+hooks-dotnet/

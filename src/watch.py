@@ -14,6 +14,7 @@ import tkinter as tk
 
 import diag
 import parse
+import reasons
 import uistate
 from collector import Collector
 from live_attach import ProbeSupervisor
@@ -35,7 +36,7 @@ from theme import (
     font_display,
     font_mono,
 )
-from version import VERSION
+from version import BUNDLED, VARIANT, VERSION
 
 # 兼容名，不随 RithmPulse 更名：与已安装的旧版 RithmicWatch 共用这把互斥体，
 # 新旧版不会同时运行（两个窗口会各自拉探针、抢同一个 live 文件）。
@@ -64,6 +65,8 @@ def blank_snapshot() -> dict:
         "stats": None,
         "probe_state": "",
         "probe_note": "",
+        "probe_detail": "",
+        "probe_reason": "",
         "latency_started": "",
         "source": "",
         "when": "",
@@ -402,7 +405,8 @@ class WatchApp:
             extra.append(f"后台错误 {errors} 次，见 %TEMP%\\{diag.LOG_NAME}")
         # 1.0.1：提示（权限不足、探针退出、后台错误）放最前面。以前排在最后，窗口窄时被截掉看不到。
         head = ("    ".join(extra) + "    ") if extra else ""
-        self.foot.configure(text=f"{head}{source}    {snap.get('when', '')}    v{VERSION}    {mode}")
+        build = f"v{VERSION}" + (" · 内置 .NET" if VARIANT == BUNDLED else "")
+        self.foot.configure(text=f"{head}{source}    {snap.get('when', '')}    {build}    {mode}")
 
     def _list_token(self) -> tuple:
         plants = self.snap["plants"]
@@ -488,6 +492,7 @@ class WatchApp:
             ("本机时钟偏移", offset_text),
             ("订单延迟", order_text),
             ("延迟来源", "实时探针" if src == "live" else ("app 日志" if src == "log" else "—")),
+            ("实时读不到的原因", self.snap.get("probe_detail") or "—"),
             ("对端", peer),
             ("连接点", item["agent"] or "—"),
             ("配置域名", "\n".join(addr_bits) if addr_bits else "—"),
@@ -544,6 +549,7 @@ def page_changes(old: list | None, new: list) -> list[int] | None:
 
 def reader(events: queue.Queue, stop: threading.Event, probe: ProbeSupervisor, clock: ClockMonitor) -> None:
     collector = Collector()
+    last_line = reasons.LastLine()
     last = None
     last_attach = -1e9
     while not stop.is_set():
@@ -553,8 +559,8 @@ def reader(events: queue.Queue, stop: threading.Event, probe: ProbeSupervisor, c
             if snap.get("latency_source") != "live" and now - last_attach > 3.0:
                 last_attach = now
                 probe.ensure_running()
-            if not snap.get("probe_note") and probe.note:
-                snap["probe_note"] = probe.note
+            # 1.0.3：底栏写明实时延迟读不到的具体原因（见 reasons.py）
+            reasons.annotate(snap, probe.snapshot_status(), now, last_line)
             snap["clock_offset_ms"] = clock.offset_ms
             snap["errors"] = diag.errors
             # 1.0 修复 G3：比较整个快照，峰值、采样时间、订阅变化都会推给界面。

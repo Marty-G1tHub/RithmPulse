@@ -42,6 +42,7 @@ jobs:
           "version=$ver" >> $env:GITHUB_OUTPUT
           "tag=$tag" >> $env:GITHUB_OUTPUT
           "exe=RithmPulse-$ver.exe" >> $env:GITHUB_OUTPUT
+          "exe_dotnet=RithmPulse-$ver-dotnet.exe" >> $env:GITHUB_OUTPUT
 
       - name: Install Python tools
         run: python -m pip install -r requirements-build.txt
@@ -49,39 +50,65 @@ jobs:
       - name: Tests
         run: python -m pytest -q tests -rs
 
-      - name: Build (LiveProbe + PyInstaller onefile)
+      - name: Build standard (framework-dependent LiveProbe)
         shell: cmd
         run: call build.bat noarchive
 
-      - name: Check exe
+      - name: Build dotnet (self-contained LiveProbe)
+        shell: cmd
+        run: call build.bat dotnet noarchive
+
+      - name: Check exes
         run: |
-          $exe = "dist\RithmPulse.exe"
-          $vi = [Diagnostics.FileVersionInfo]::GetVersionInfo((Resolve-Path $exe))
-          if ($vi.FileVersion -ne '${{ steps.ver.outputs.version }}') { throw "FileVersion $($vi.FileVersion)" }
-          $probe = [Diagnostics.FileVersionInfo]::GetVersionInfo((Resolve-Path hooks\LiveProbe.exe))
-          if ($probe.FileVersion -ne '${{ steps.ver.outputs.version }}') { throw "LiveProbe FileVersion $($probe.FileVersion)" }
-          $list = pyi-archive_viewer -l -r $exe | Out-String
-          foreach ($need in 'hooks\LiveProbe.exe', 'hooks/LiveProbe.exe', 'VERSION.txt', 'app.ico') {
-            if ($list -match [regex]::Escape($need)) { Write-Host "bundled: $need" }
+          $ver = '${{ steps.ver.outputs.version }}'
+          $builds = @(
+            @{ exe = 'dist\RithmPulse.exe'; probe = 'hooks'; variant = 'standard' },
+            @{ exe = 'dist\RithmPulse-dotnet.exe'; probe = 'hooks-dotnet'; variant = 'dotnet' }
+          )
+          foreach ($b in $builds) {
+            Write-Host "== $($b.exe)"
+            $vi = [Diagnostics.FileVersionInfo]::GetVersionInfo((Resolve-Path $b.exe))
+            if ($vi.FileVersion -ne $ver) { throw "$($b.exe) FileVersion $($vi.FileVersion)" }
+            $probe = Join-Path $b.probe 'LiveProbe.exe'
+            $pv = [Diagnostics.FileVersionInfo]::GetVersionInfo((Resolve-Path $probe))
+            if ($pv.FileVersion -ne $ver) { throw "$probe FileVersion $($pv.FileVersion)" }
+            Write-Host "probe: $probe $((Get-Item $probe).Length) bytes"
+            $list = pyi-archive_viewer -l -r $b.exe | Out-String
+            foreach ($need in 'LiveProbe\.exe', 'VERSION\.txt', 'variant\.txt', 'app\.ico') {
+              if ($list -notmatch $need) { throw "$need not bundled in $($b.exe)" }
+            }
+            $p = Start-Process -FilePath $b.exe -ArgumentList '--version' -Wait -PassThru
+            if ($p.ExitCode -ne 0) { throw "$($b.exe) --version exit code $($p.ExitCode)" }
+            # 没有 ATAS 的 runner 上 --once 应返回 2（找不到进程），而不是 .NET 宿主错误码
+            $q = Start-Process -FilePath $probe -ArgumentList '--once' -Wait -PassThru -NoNewWindow
+            if ($q.ExitCode -ne 2) { throw "$probe --once exit code $($q.ExitCode) (expected 2)" }
           }
-          if ($list -notmatch 'LiveProbe\.exe') { throw "LiveProbe.exe not bundled" }
-          if ($list -notmatch 'VERSION\.txt') { throw "VERSION.txt not bundled" }
-          $p = Start-Process -FilePath $exe -ArgumentList '--version' -Wait -PassThru
-          if ($p.ExitCode -ne 0) { throw "--version exit code $($p.ExitCode)" }
+          # dotnet 版的探针必须是自包含单文件：运行时打包在 exe 里，不依赖共享框架
+          $sc = 'hooks-dotnet\LiveProbe.exe'
+          $files = @(Get-ChildItem hooks-dotnet -File | Where-Object { $_.Extension -ne '.pdb' })
+          if ($files.Count -ne 1) { throw "hooks-dotnet should hold only LiveProbe.exe, got: $($files.Name -join ', ')" }
+          $raw = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes((Resolve-Path $sc)))
+          if ($raw -notmatch '"includedFrameworks"') { throw "$sc is not self-contained" }
+          $fd = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes((Resolve-Path hooks\LiveProbe.exe)))
+          if ($fd -match '"includedFrameworks"') { throw "hooks\LiveProbe.exe should be framework-dependent" }
+          if ((Get-Item $sc).Length -lt 20MB) { throw "$sc too small for a bundled runtime" }
 
       - name: Package
         id: pkg
         run: |
           New-Item -ItemType Directory -Force out | Out-Null
-          $name = '${{ steps.ver.outputs.exe }}'
-          Copy-Item dist\RithmPulse.exe "out\$name"
-          $hash = (Get-FileHash -Algorithm SHA256 "out\$name").Hash.ToLower()
-          $size = (Get-Item "out\$name").Length
-          "$hash  $name" | Set-Content -Encoding ascii out\SHA256.txt
+          $ver = '${{ steps.ver.outputs.version }}'
+          $pairs = [ordered]@{ "RithmPulse-$ver.exe" = 'dist\RithmPulse.exe'; "RithmPulse-$ver-dotnet.exe" = 'dist\RithmPulse-dotnet.exe' }
+          $lines = @()
+          foreach ($name in $pairs.Keys) {
+            Copy-Item $pairs[$name] "out\$name"
+            $hash = (Get-FileHash -Algorithm SHA256 "out\$name").Hash.ToLower()
+            $size = (Get-Item "out\$name").Length
+            $lines += "$hash  $name"
+            "### $name`n`n- size: $size bytes`n- SHA256: ``$hash```n" >> $env:GITHUB_STEP_SUMMARY
+          }
+          $lines | Set-Content -Encoding ascii out\SHA256.txt
           Get-Content out\SHA256.txt
-          "size=$size" >> $env:GITHUB_OUTPUT
-          "sha256=$hash" >> $env:GITHUB_OUTPUT
-          "### $name`n`n- size: $size bytes`n- SHA256: ``$hash``" >> $env:GITHUB_STEP_SUMMARY
 
       - uses: actions/upload-artifact@v7
         with:
@@ -99,5 +126,5 @@ jobs:
             gh release create $tag --title "RithmPulse $tag" --notes "见 CHANGELOG.md" --verify-tag
             if ($LASTEXITCODE -ne 0) { throw "release create failed" }
           }
-          gh release upload $tag "out\${{ steps.ver.outputs.exe }}" out\SHA256.txt --clobber
+          gh release upload $tag "out\${{ steps.ver.outputs.exe }}" "out\${{ steps.ver.outputs.exe_dotnet }}" out\SHA256.txt --clobber
           if ($LASTEXITCODE -ne 0) { throw "release upload failed" }

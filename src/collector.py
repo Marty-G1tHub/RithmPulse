@@ -185,6 +185,8 @@ class LiveWatcher:
         self.clock = clock
         self._seq: int | None = None
         self._seq_at = 0.0
+        self._state = ""
+        self._state_at = 0.0
         self.history: deque = deque()
 
     def poll(self) -> dict | None:
@@ -211,6 +213,10 @@ class LiveWatcher:
             self.history.popleft()
         live["alive"] = now - self._seq_at <= LIVE_ALIVE_SEC
         live["ok"] = live["alive"] and self._usable(live)
+        # 1.0.3：同一状态持续了多久（例如“正在扫描内存，已 40 秒”）。
+        if live["state"] != self._state:
+            self._state, self._state_at = live["state"], now
+        live["state_sec"] = now - self._state_at
         return live
 
     @staticmethod
@@ -240,6 +246,7 @@ PROBE_STATE_NOTE = {
     "access_denied": "无法读取 ATAS 进程（权限不足，ATAS 可能以管理员身份运行）",
     "not_found": "没有找到延迟对象",
     "error": "探针出错，详见 ATASX-liveprobe.log",
+    "incompatible": "ATAS 版本不兼容，找不到延迟对象的类型",
 }
 
 
@@ -286,6 +293,8 @@ class Collector:
         if live and live["ok"] and parse.market_down(plants):
             note = "行情连接已断开，不采用内存读数"
         snap["probe_state"] = probe_state
+        snap["probe_state_sec"] = int(live["state_sec"]) if probe_state else None
+        snap["live_market_down"] = bool(live and live["ok"] and parse.market_down(plants))
         snap["probe_note"] = note
         start = self.rlog.session_start
         snap["latency_started"] = start.strftime(parse.STAMP_FMT) if start else ""

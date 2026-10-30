@@ -223,3 +223,25 @@ def test_real_wheel_events(app):
     app.root.update()
     assert app.list.canvasy(0) <= 0
     assert app.page_body.index("@0,0") == "4.0"  # 指针在列表上时详情也不动
+
+
+def test_footer_states_reason_first(app):
+    """1.0.3：回退到日志时，底栏最前面写明实时延迟读不到的原因，详情页给完整说明。"""
+    import reasons
+
+    snap = _long_snapshot()
+    snap.update(latency_source="log", median=120, probe_state="access_denied")
+    reasons.annotate(snap, {"kind": "starting", "since": 0.0}, 1000.0)
+    app.snap = snap
+    app._paint()
+    app.root.update()
+    foot = app.foot.cget("text")
+    assert foot.startswith("读不到实时延迟：权限不足")
+    assert "log" in foot
+    body = app.page_body.get("1.0", "end")
+    assert "实时读不到的原因" in body and "以管理员身份运行" in body
+    snap = dict(snap, latency_source="live", probe_state="ok")
+    reasons.annotate(snap, None, 1000.0)
+    app.snap = snap
+    app._paint()
+    assert not app.foot.cget("text").startswith("读不到")

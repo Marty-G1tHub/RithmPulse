@@ -15,6 +15,12 @@ internal static class Finder
 
     const int Page = 4096;
 
+    /// <summary>
+    /// 1.0.3：上一次 Find 是不是因为 ATAS 版本对不上而失败（进程里没有 CLR、找不到
+    /// ConnectorLatencyAdapter、延迟字段认不出）。这时扫多少遍都没用，探针写 incompatible。
+    /// </summary>
+    internal static bool Incompatible { get; private set; }
+
     internal static ScanResult Find(int pid, nint handle, IReadOnlySet<ulong>? exclude = null)
     {
         if (!TryPrepare(pid, out var shape, out var ranges))
@@ -29,16 +35,22 @@ internal static class Finder
         DataTarget? target = null;
         ClrRuntime? runtime = null;
         var sw = Stopwatch.StartNew();
+        Incompatible = false;
         try
         {
             target = DataTarget.AttachToProcess(pid, suspend: false);
             if (target.ClrVersions.IsEmpty)
+            {
+                Log("no CLR in target process");
+                Incompatible = true;
                 return false;
+            }
             runtime = target.ClrVersions[0].CreateRuntime();
             runtime.FlushCachedData();
             if (!TryShape(runtime, out shape))
             {
                 Log("mt missing");
+                Incompatible = true;
                 return false;
             }
             foreach (var seg in runtime.Heap.Segments)

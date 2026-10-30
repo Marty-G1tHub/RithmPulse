@@ -5,6 +5,12 @@
   （exe 被占用）或复制失败时继续用旧文件，不让读取线程崩掉。
 - G9：用 --parent 把自己的 pid 交给探针，监视器意外退出时探针自己退出。
 - G11：探针启动后很快退出就指数退避（3 秒到 5 分钟），记下退出码。
+
+1.0.3：
+- 除了给人看的 note，再记一个结构化的 status（kind / code / text），底栏据此写明
+  实时延迟读不到的具体原因（见 reasons.py）。
+- 两个发行包的探针不同（自带 .NET 的大得多），部署到各自的子目录，互不覆盖：
+  普通版 hooks/LiveProbe.exe（与 1.0.x 相同），-dotnet 版 hooks/dotnet/LiveProbe.exe。
 """
 from __future__ import annotations
 
@@ -17,6 +23,7 @@ import time
 from pathlib import Path
 
 import diag
+import version
 from winproc import CREATE_NO_WINDOW, mutex_exists, process_running
 
 # 与 LiveProbe 里的 MutexName 是同一把锁。兼容名，不随 RithmPulse 更名：
@@ -44,9 +51,11 @@ def bundled_probe() -> Path:
     return project_root() / "hooks" / "LiveProbe.exe"
 
 
-def deploy_dir() -> Path:
-    base = os.environ.get("LOCALAPPDATA") or str(project_root())
-    return Path(base) / "RithmPulse" / "hooks"
+def deploy_dir(variant: str | None = None) -> Path:
+    base = Path(os.environ.get("LOCALAPPDATA") or str(project_root())) / "RithmPulse" / "hooks"
+    if (variant or version.VARIANT) == version.BUNDLED:
+        return base / "dotnet"
+    return base
 
 
 def sha256_of(path: Path) -> str:
@@ -97,6 +106,19 @@ class ProbeSupervisor:
         self._next_try = 0.0
         self._backoff = BACKOFF_MIN
         self.note = ""
+        # kind: "" 无问题 / no_atas / deploy / spawn / runtime / quick_exit / starting / external
+        self.status: dict = {"kind": "", "code": None, "text": "", "since": 0.0, "retry_at": 0.0}
+
+    def _set(self, kind: str, now: float, code: int | None = None, text: str = "") -> None:
+        if kind != self.status["kind"] or code != self.status["code"]:
+            self.status = {"kind": kind, "code": code, "text": text, "since": now, "retry_at": 0.0}
+        else:
+            self.status["text"] = text
+        self.status["retry_at"] = self._next_try
+
+    def snapshot_status(self) -> dict:
+        with self._lock:
+            return dict(self.status)
 
     def _external_running(self) -> bool:
         try:
@@ -116,9 +138,11 @@ class ProbeSupervisor:
             self._backoff = min(self._backoff * 2, BACKOFF_MAX)
             hint = "（可能缺少 .NET 8 运行时 x64）" if code in FRAMEWORK_MISSING else ""
             self.note = f"LiveProbe 退出码 {code}{hint}，{int(self._backoff)} 秒内重试"
+            self._set("runtime" if code in FRAMEWORK_MISSING else "quick_exit", now, code=code)
             diag.info(f"probe exited quickly code={code} lived={lived:.1f}s", key="probe-exit")
         else:
             self._backoff = BACKOFF_MIN
+            self._set("", now)
             diag.info(f"probe exited code={code} lived={lived:.0f}s", key="probe-exit")
 
     def ensure_running(self) -> bool:
@@ -127,18 +151,26 @@ class ProbeSupervisor:
             self._reap(now)
             if not process_running(ATAS_IMAGE):
                 self.note = "ATAS 未运行"
+                self._set("no_atas", now)
                 return False
+            if self.status["kind"] == "no_atas":
+                self._set("starting" if self._proc is not None else "", now)
             if self._proc is not None:
                 return True
             if self._external_running():
+                # 别的探针（例如旧版 RithmicWatch 的）持有锁。它在跑就不部署，免得替换正在用的 exe。
                 self.note = ""
+                self._set("external", now)
                 return True
+            if self.status["kind"] in ("starting", "external"):
+                self._set("", now)
             if now < self._next_try:
                 return False
             exe, why = deploy(bundled_probe(), deploy_dir() / "LiveProbe.exe", probe_busy=False)
             if exe is None:
                 self.note = why
                 self._next_try = now + BACKOFF_MAX
+                self._set("deploy", now, text=why)
                 return False
             env = dict(os.environ, DOTNET_DISABLE_GUI_ERRORS="1")
             try:
@@ -157,9 +189,11 @@ class ProbeSupervisor:
                 self.note = f"启动 LiveProbe 失败: {exc}"
                 self._next_try = now + self._backoff
                 self._backoff = min(self._backoff * 2, BACKOFF_MAX)
+                self._set("spawn", now, code=getattr(exc, "winerror", None) or exc.errno, text=str(exc))
                 return False
             self._started_at = now
             self.note = ""
+            self._set("starting", now)
             return True
 
     def stop(self) -> None:

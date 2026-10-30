@@ -204,7 +204,8 @@ def parse_app(text: str, not_before: datetime | None = None) -> dict:
 
 
 # LiveProbe 写出的一行：stamp \t market \t orders \t state \t seq \t changed_age_ms \n
-LIVE_STATES = {"ok", "stale", "zero", "scanning", "no_atas", "access_denied", "not_found", "error"}
+# 1.0.3 加 incompatible（ATAS 版本对不上）。行格式不变，旧版窗口读到新状态只会当成没有实时数。
+LIVE_STATES = {"ok", "stale", "zero", "scanning", "no_atas", "access_denied", "not_found", "error", "incompatible"}
 
 
 def parse_live_text(text: str) -> dict | None:
