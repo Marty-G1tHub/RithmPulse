@@ -14,6 +14,7 @@ import tkinter as tk
 
 import diag
 import parse
+import uistate
 from collector import Collector
 from live_attach import ProbeSupervisor
 from sntp import ClockMonitor
@@ -70,27 +71,82 @@ def blank_snapshot() -> dict:
 
 
 class WatchApp:
-    ROW = 64
+    ROW = 64  # 100% 缩放下的标准行高（像素），实际按 DPI 放大
+    ROW_MIN = 44  # 窗口太矮时压缩到的最小行高（两行文字）
+    PAGE_W = 320  # 右侧详情栏宽度（100% 缩放）
 
-    def __init__(self, root: tk.Tk) -> None:
+    def __init__(self, root: tk.Tk, state: dict | None = None) -> None:
         self.root = root
+        # 1.0.1：像素尺寸按 DPI 放大。以前 150%/200% 缩放下字变大、行高和详情栏宽度不变，
+        # 文字挤在一起、详情被截断。
+        try:
+            self.dpi = max(root.winfo_fpixels("1i") / 96.0, 1.0)
+        except tk.TclError:
+            self.dpi = 1.0
+        self.row = uistate.scale(self.ROW, self.dpi)
+        self.row_min = uistate.scale(self.ROW_MIN, self.dpi)
+        self._row_h = self.row
+        self._wheel_pending = 0
+        self._pump_id = None
+        self._normal_geometry = ""
+        state = state or {}
         # 1.0 修复 P1：首次读盘交给读取线程，界面先用空快照立刻出来。
         self.snap = blank_snapshot()
         self.clock_offset_ms: int | None = None
         self.probe_note = ""
         self._page_drawn = None
-        self.selected = 0
+        selected = state.get("selected")
+        self.selected = selected if isinstance(selected, int) and 0 <= selected < len(parse.PLANTS) else 0
+        self._page_lines: list | None = None
         self._events: queue.Queue = queue.Queue()
         self._last_size = (0, 0)
         self._list_drawn = None
         root.title(window_title())
         root.configure(bg=BG)
-        root.geometry("960x640")
-        root.minsize(760, 520)
+        self._apply_geometry(state)
         self._build()
+        self._bind_input()
         self._paint()
-        root.after(300, self._pump)
-        root.bind("<MouseWheel>", self._wheel)
+        self._pump_id = root.after(300, self._pump)
+        root.bind("<Configure>", self._on_root_configure, add="+")
+
+    def _apply_geometry(self, state: dict) -> None:
+        """1.0.1：窗口大小随 DPI 放大，并恢复上次的位置和大小（位置不在任何屏幕上时只恢复大小）。"""
+        root = self.root
+        screen = (root.winfo_screenwidth(), root.winfo_screenheight())
+        min_w = min(uistate.scale(760, self.dpi), int(screen[0] * 0.95))
+        min_h = min(uistate.scale(520, self.dpi), int(screen[1] * 0.9))
+        root.minsize(min_w, min_h)
+        default = f"{min(uistate.scale(960, self.dpi), screen[0])}x{min(uistate.scale(640, self.dpi), int(screen[1] * 0.92))}"
+        geometry = None
+        saved = state.get("geometry")
+        if isinstance(saved, str):
+            geometry = uistate.restore_geometry(saved, (min_w, min_h), screen, uistate.monitor_rects(screen))
+        root.geometry(geometry or default)
+        if state.get("zoomed") is True:
+            try:
+                root.state("zoomed")
+            except tk.TclError:  # X11 没有 zoomed
+                pass
+
+    def window_state(self) -> dict:
+        """关窗时保存：最大化/最小化时存的是还原后的大小，不是全屏或 -32000 那个位置。"""
+        try:
+            zoomed = self.root.state() == "zoomed"
+            if self.root.state() == "normal":
+                self._normal_geometry = self.root.geometry()
+        except tk.TclError:
+            zoomed = False
+        return {"geometry": self._normal_geometry, "zoomed": zoomed, "selected": self.selected}
+
+    def _on_root_configure(self, event) -> None:
+        if event.widget is not self.root:
+            return
+        try:
+            if self.root.state() == "normal":
+                self._normal_geometry = self.root.geometry()
+        except tk.TclError:
+            pass
 
     def _build(self) -> None:
         top = tk.Frame(self.root, bg=BG)
@@ -106,7 +162,8 @@ class WatchApp:
         since_box = tk.Frame(tool, bg=BG)
         since_box.pack(side="right")
         tk.Label(since_box, text="登陆时长", bg=BG, fg=FAINT, font=font_cjk(9)).pack(side="left")
-        self.since = tk.Label(since_box, text="—", bg=BG, fg=MUTED, font=font_mono(10), width=8, anchor="e")
+        # 宽 9 个字符：会话超过 100 小时（“123:45:67”）时不再被截掉最左一位
+        self.since = tk.Label(since_box, text="—", bg=BG, fg=MUTED, font=font_mono(10), width=9, anchor="e")
         self.since.pack(side="left", padx=(8, 0))
         self._since_text = ""
         self.chip = tk.Label(tool, text="等待延迟", bg=SELECT, fg=MUTED, font=font_cjk(9), padx=10, pady=4)
@@ -123,15 +180,19 @@ class WatchApp:
         body = tk.Frame(self.root, bg=BG)
         body.pack(fill="both", expand=True, padx=28, pady=(0, 8))
         body.grid_columnconfigure(0, weight=1)
-        body.grid_columnconfigure(1, weight=0, minsize=320)
+        page_w = uistate.scale(self.PAGE_W, self.dpi)
+        body.grid_columnconfigure(1, weight=0, minsize=page_w)
         body.grid_rowconfigure(0, weight=1)
 
-        self.list = tk.Canvas(body, bg=SURFACE, highlightthickness=0, bd=0, yscrollincrement=self.ROW)
+        # 1.0.1：四个服务器是固定版面，不能滚动。以前 scrollregion 比可视区高时（窗口矮或高 DPI）
+        # 滚轮会把整列往上推一行并停在那里；现在 scrollregion 始终等于可视区，且不接滚轮。
+        self.list = tk.Canvas(body, bg=SURFACE, highlightthickness=0, bd=0, cursor="hand2", takefocus=0)
         self.list.grid(row=0, column=0, sticky="nsew", padx=(0, 16))
         self.list.bind("<Configure>", self._on_list_configure)
         self.list.bind("<Button-1>", self._on_click)
 
-        page = tk.Frame(body, bg=SURFACE, width=320)
+        page = tk.Frame(body, bg=SURFACE, width=page_w)
+        self.page = page
         page.grid(row=0, column=1, sticky="nsew")
         page.grid_propagate(False)
         page.grid_columnconfigure(0, weight=1)
@@ -151,7 +212,7 @@ class WatchApp:
             font=font_cjk(10),
             anchor="w",
             justify="left",
-            wraplength=270,
+            wraplength=page_w - uistate.scale(50, self.dpi),
         )
         self.page_reason.grid(row=1, column=0, sticky="ew", pady=(6, 0))
         self.page_reason.grid_remove()
@@ -167,6 +228,7 @@ class WatchApp:
             pady=4,
             highlightthickness=0,
             cursor="arrow",
+            takefocus=0,
         )
         self.page_body.grid(row=3, column=0, sticky="nsew")
         self.page_body.configure(state="disabled")
@@ -183,17 +245,81 @@ class WatchApp:
         self._last_size = size
         self._paint_list()
 
-    def _wheel(self, event) -> None:
-        x, y = self.root.winfo_pointerxy()
-        widget = self.root.winfo_containing(x, y)
-        if widget is self.list:
-            self.list.yview_scroll(int(-event.delta / 120), "units")
+    def _bind_input(self) -> None:
+        """滚轮和键盘统一在这里分派（1.0.1）。
+
+        滚轮：只有指针在右侧详情栏上时才滚动详情；其他地方（包括左侧服务器列表）一律不动。
+        Windows 的 Tk 8.6 可能把滚轮事件发给有焦点的控件而不是指针下的控件，所以按指针位置判断。
+        详情栏自己的绑定返回 "break"，避免 Text 默认绑定再滚一遍。
+        """
+        root, text = self.root, self.page_body
+        for target in (root, text):
+            target.bind("<MouseWheel>", self._wheel)
+            target.bind("<Button-4>", lambda e: self._wheel(e, delta=uistate.WHEEL_NOTCH))  # X11 上滚
+            target.bind("<Button-5>", lambda e: self._wheel(e, delta=-uistate.WHEEL_NOTCH))  # X11 下滚
+            target.bind("<Shift-MouseWheel>", lambda e: "break")
+            target.bind("<Up>", lambda e: self._move_selection(-1))
+            target.bind("<Down>", lambda e: self._move_selection(1))
+            target.bind("<Prior>", lambda e: self._scroll_page(-1, "pages"))
+            target.bind("<Next>", lambda e: self._scroll_page(1, "pages"))
+            target.bind("<Home>", lambda e: self._scroll_to(0.0))
+            target.bind("<End>", lambda e: self._scroll_to(1.0))
+        for index in range(len(parse.PLANTS)):
+            root.bind(str(index + 1), lambda e, i=index: self._select(i))
+        # 只读文本以前点了拿不到焦点，选中文字后 Ctrl+C 没反应。
+        text.bind("<Button-1>", lambda e: text.focus_set(), add="+")
+        text.bind("<Control-a>", self._select_all)
+        text.bind("<Control-A>", self._select_all)
+
+    def _in_page(self, widget) -> bool:
+        while widget is not None:
+            if widget is self.page:
+                return True
+            widget = getattr(widget, "master", None)
+        return False
+
+    def _wheel(self, event, delta: int | None = None) -> str:
+        try:
+            x, y = self.root.winfo_pointerxy()
+            widget = self.root.winfo_containing(x, y)
+        except (tk.TclError, KeyError):
+            widget = None
+        if widget is None or not self._in_page(widget):
+            self._wheel_pending = 0
+            return "break"
+        lines, self._wheel_pending = uistate.wheel_steps(
+            self._wheel_pending, event.delta if delta is None else delta
+        )
+        if lines:
+            self.page_body.yview_scroll(lines, "units")
+        return "break"
+
+    def _scroll_page(self, count: int, what: str) -> str:
+        self.page_body.yview_scroll(count, what)
+        return "break"
+
+    def _scroll_to(self, fraction: float) -> str:
+        self.page_body.yview_moveto(fraction)
+        return "break"
+
+    def _select_all(self, _event=None) -> str:
+        self.page_body.tag_add("sel", "1.0", "end-1c")
+        return "break"
+
+    def _move_selection(self, step: int) -> str:
+        self._select((self.selected + step) % len(parse.PLANTS))
+        return "break"
+
+    def _select(self, index: int) -> str:
+        if index != self.selected:
+            self.selected = index
+            self._paint()
+        return "break"
 
     def _on_click(self, event) -> None:
-        row = int(self.list.canvasy(event.y) // self.ROW)
+        row = int(event.y // max(self._row_h, 1))
         if 0 <= row < len(parse.PLANTS):
-            self.selected = row
-            self._paint()
+            self._select(row)
 
     def _pump(self) -> None:
         if not self.root.winfo_exists():
@@ -212,7 +338,15 @@ class WatchApp:
         except Exception as exc:  # 1.0 修复 P8：不再静默吞掉，写进诊断日志
             diag.error("ui.paint", exc)
         if self.root.winfo_exists():
-            self.root.after(300, self._pump)
+            self._pump_id = self.root.after(300, self._pump)
+
+    def cancel(self) -> None:
+        if self._pump_id is not None:
+            try:
+                self.root.after_cancel(self._pump_id)
+            except tk.TclError:
+                pass
+            self._pump_id = None
 
     def _tick_login(self) -> None:
         started = (self.snap or {}).get("latency_started") or ""
@@ -266,8 +400,9 @@ class WatchApp:
         errors = snap.get("errors") or 0
         if errors:
             extra.append(f"后台错误 {errors} 次，见 %TEMP%\\{diag.LOG_NAME}")
-        tail = ("    " + "    ".join(extra)) if extra else ""
-        self.foot.configure(text=f"{source}    {snap.get('when', '')}    v{VERSION}    {mode}{tail}")
+        # 1.0.1：提示（权限不足、探针退出、后台错误）放最前面。以前排在最后，窗口窄时被截掉看不到。
+        head = ("    ".join(extra) + "    ") if extra else ""
+        self.foot.configure(text=f"{head}{source}    {snap.get('when', '')}    v{VERSION}    {mode}")
 
     def _list_token(self) -> tuple:
         plants = self.snap["plants"]
@@ -284,20 +419,28 @@ class WatchApp:
         canvas = self.list
         canvas.delete("all")
         width = max(canvas.winfo_width(), 280)
+        height = max(canvas.winfo_height(), 1)
+        rows = len(parse.PLANTS)
+        rh = uistate.row_height(height, self.row, self.row_min, rows)
+        self._row_h = rh
+        pad = uistate.scale(18, self.dpi)
         plants = self.snap["plants"]
         for index, name in enumerate(parse.PLANTS):
             item = plants[name]
-            y = index * self.ROW
+            y = index * rh
             bg = SELECT if index == self.selected else SURFACE
-            canvas.create_rectangle(0, y, width, y + self.ROW, fill=bg, width=0)
-            canvas.create_text(18, y + 18, text=name, anchor="w", fill=INK, font=font_cjk(12))
+            canvas.create_rectangle(0, y, width, y + rh, fill=bg, width=0)
+            canvas.create_text(pad, y + rh * 0.28, text=name, anchor="w", fill=INK, font=font_cjk(12))
             peer = item["peer"]
             port = item["port"]
             sub = f"{peer}:{port}" if peer else "—"
-            canvas.create_text(18, y + 40, text=sub, anchor="w", fill=MUTED, font=font_mono(9))
+            canvas.create_text(pad, y + rh * 0.63, text=sub, anchor="w", fill=MUTED, font=font_mono(9))
             tone = UPDATE if item["code"] in parse.BAD else OK if item["code"] == "LoginComplete" else MUTED
-            canvas.create_text(width - 18, y + 28, text=item["status"], anchor="e", fill=tone, font=font_cjk(10))
-        canvas.configure(scrollregion=(0, 0, width, self.ROW * len(parse.PLANTS)))
+            canvas.create_text(width - pad, y + rh * 0.44, text=item["status"], anchor="e", fill=tone, font=font_cjk(10))
+        # 滚动区域等于可视区：confine 下画布无处可滚，左侧永远从第一行开始显示。
+        canvas.configure(scrollregion=(0, 0, width, height), confine=True)
+        canvas.yview_moveto(0)
+        canvas.xview_moveto(0)
         self._list_drawn = self._list_token()
 
     def _paint_page(self) -> None:
@@ -354,17 +497,49 @@ class WatchApp:
         if token == self._page_drawn:  # 内容没变就不重建，免得打断选中文字（P9）
             return
         self._page_drawn = token
+        self._render_page(lines)
+
+    def _render_page(self, lines: list[tuple[str, str]]) -> None:
+        """1.0.1：只替换变了的那几行，滚动位置和选中文字都保留。
+
+        以前每秒延迟一变就 delete("1.0", "end") 整页重插，Text 的视图被重置到顶部，
+        用户往下滚的详情立刻弹回去。现在每个值带自己的 tag（v0、v1……），原地替换。
+        标签结构变了（极少见）才整页重建，这时按比例恢复原来的滚动位置。
+        """
         text = self.page_body
+        old = self._page_lines
         text.configure(state="normal")
-        text.delete("1.0", "end")
-        if not self.page_tag_ready:
-            text.tag_configure("k", foreground=FAINT, font=font_cjk(9))
-            text.tag_configure("q", foreground=MUTED, font=font_cjk(10), spacing3=8)
-            self.page_tag_ready = True
-        for label, value in lines:
-            text.insert("end", label + "\n", "k")
-            text.insert("end", value + "\n", "q")
-        text.configure(state="disabled")
+        try:
+            if not self.page_tag_ready:
+                text.tag_configure("k", foreground=FAINT, font=font_cjk(9))
+                text.tag_configure("q", foreground=MUTED, font=font_cjk(10), spacing3=8)
+                self.page_tag_ready = True
+            changed = page_changes(old, lines)
+            if changed is None:
+                first = text.yview()[0]
+                text.delete("1.0", "end")
+                for index, (label, value) in enumerate(lines):
+                    text.insert("end", label + "\n", "k")
+                    text.insert("end", value + "\n", ("q", f"v{index}"))
+                text.yview_moveto(first)
+            else:
+                for index in changed:
+                    ranges = text.tag_ranges(f"v{index}")
+                    if len(ranges) < 2:
+                        continue
+                    start, end = str(ranges[0]), str(ranges[1])
+                    text.delete(start, end)
+                    text.insert(start, lines[index][1] + "\n", ("q", f"v{index}"))
+        finally:
+            text.configure(state="disabled")
+        self._page_lines = list(lines)
+
+
+def page_changes(old: list | None, new: list) -> list[int] | None:
+    """详情页哪几行的值变了。标签结构不同（或首次绘制）返回 None，表示要整页重建。"""
+    if old is None or len(old) != len(new) or any(a[0] != b[0] for a, b in zip(old, new, strict=True)):
+        return None
+    return [i for i, (a, b) in enumerate(zip(old, new, strict=True)) if a[1] != b[1]]
 
 
 def reader(events: queue.Queue, stop: threading.Event, probe: ProbeSupervisor, clock: ClockMonitor) -> None:
@@ -417,7 +592,7 @@ def run_window() -> int:
     apply_window_icon(root)
     # Re-apply after the shell assigns the exe icon on first show.
     root.after(200, lambda: apply_window_icon(root))
-    app = WatchApp(root)
+    app = WatchApp(root, uistate.load_state())
     stop = threading.Event()
     probe = ProbeSupervisor()
     clock = ClockMonitor()
@@ -433,6 +608,11 @@ def run_window() -> int:
         probe.stop()
 
     def close() -> None:
+        try:
+            uistate.save_state(app.window_state())
+        except Exception as exc:  # 存不了位置不影响关窗
+            diag.error("ui.state", exc)
+        app.cancel()
         shutdown()
         root.destroy()
 

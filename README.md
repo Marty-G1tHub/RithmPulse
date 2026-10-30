@@ -24,7 +24,13 @@
 | 顶栏右侧 | 延迟来源（实时 / 日志）和本次会话的登陆时长 |
 | 左侧列表 | Market Data、Repository、Trading System、PnL 四个连接 |
 | 右侧详情 | 选中连接的状态、失败原因、对端地址、配置域名；延迟的峰值、采样时间、近 5 分钟分布、本机时钟偏移 |
-| 底栏 | 当前 rlog 文件、版本、探针状态、后台错误计数 |
+| 底栏 | 提示（权限不足、探针退出、后台错误计数）、当前 rlog 文件、版本、延迟来源 |
+
+左侧四个连接是固定版面，不滚动；右侧详情内容多时用滚轮滚动，每秒刷新不会把位置弹回顶部。
+
+键盘：`↑` / `↓` 或 `1`–`4` 切换连接；`PgUp` / `PgDn` / `Home` / `End` 滚动详情；在详情里点一下后可以 `Ctrl+A` 全选、`Ctrl+C` 复制。
+
+窗口大小、位置、是否最大化和选中的连接会在关窗时记住；上次的位置不在任何显示器上（例如拔掉了副屏）时只恢复大小。
 
 延迟有两个来源：
 
@@ -45,6 +51,7 @@
 | 文件 | 用途 |
 |------|------|
 | `%LOCALAPPDATA%\RithmPulse\hooks\LiveProbe.exe` | 探针，从 exe 内释放；内容没变不重写 |
+| `%LOCALAPPDATA%\RithmPulse\window.json` | 窗口大小、位置、选中的连接 |
 | `%TEMP%\ATASX-rithmic-live.txt` | 探针写出的实时延迟 |
 | `%TEMP%\ATASX-rithmic-slot.txt` | 探针缓存的对象地址 |
 | `%TEMP%\ATASX-liveprobe.log` | 探针日志，1MB 轮转 |
@@ -111,7 +118,7 @@ python -m pytest -q tests
 
 | 路径 | 说明 |
 |------|------|
-| `src/` | 窗口（`watch`）、采集（`collector`、`logtail`）、解析（`parse`）、探针管理（`live_attach`）、Win32（`winproc`、`winicon`）、诊断（`diag`）、时钟（`sntp`） |
+| `src/` | 窗口（`watch`）、采集（`collector`、`logtail`）、解析（`parse`）、探针管理（`live_attach`）、Win32（`winproc`、`winicon`）、诊断（`diag`）、时钟（`sntp`）、界面状态与滚轮（`uistate`） |
 | `probe/LiveProbe/` | .NET 8 只读探针（ClrMD） |
 | `tests/` | pytest |
 | `tools/gen_version_info.py` | 由 `VERSION.txt` 生成 exe 版本资源 |
