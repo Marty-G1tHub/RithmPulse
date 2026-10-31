@@ -324,8 +324,9 @@ def test_nodetest_window_is_cancelled_on_close(app):
     slow = threading.Event()
     saved = []
     app.nodetest_tools = _node_tools(slow=slow, saved=saved)
-    app.root.event_generate("<Control-t>")
-    app.root.update()
+    # Windows 上没有焦点时 event_generate 合成的按键不会送达，这里只检查绑定，再直接调用
+    assert app.root.bind("<Control-t>") and app.root.bind("<Control-T>")
+    app.open_nodetest()
     win = app.nodewin
     assert win is not None
     assert _wait(app, lambda: any(s.startswith("ping") for s in win.stages))
