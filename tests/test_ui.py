@@ -333,9 +333,11 @@ def test_nodetest_window_runs_in_background_and_recommends(app):
     win = app.nodewin
     assert win is not None and win.thread is not None
     assert _wait(app, lambda: _done(win))
-    assert not win.rframe.winfo_ismapped()  # 只测 ATAS 节点时不显示 Rithmic 区
+    assert win.scroll.winfo_ismapped()
+    # 1.0.6：共用一张表；只测 ATAS 时表里没有 Rithmic 分区
+    assert "Rithmic 网关" not in [r[0] for r in win.table_text()]
     rows = win.table_text()
-    assert rows[0][:2] == ["节点", "IP"] and rows[0][6] == "TCP 6450"
+    assert rows[0][:2] == ["节点", "地址"] and rows[0][6] == "TCP 6450"
     # R2 的 TCP 0.5 ms 虽然评分最低，也照算；但会标出可能被代理干扰
     assert [r[0] for r in rows[1:]] == ["R2", "F2", "E2", "T2"]
     assert rows[1][8].startswith("推荐") and "可能被代理" in rows[1][8]
@@ -386,20 +388,25 @@ def test_nodetest_all_mode_runs_atas_then_rithmic_gateways(app):
     app.nodetest_tools = _node_tools(saved=saved, mode="all")
     app.open_nodetest()
     win = app.nodewin
-    assert win.table.winfo_ismapped() or True
     assert _wait(app, lambda: _done(win))
     assert win.report is not None and win.rreport is not None
-    assert win.table.winfo_ismapped() and win.rframe.winfo_ismapped()
-    text = win.rithmic_text()
-    lines = [x for x in text.splitlines() if x.strip()]
-    assert lines[0].startswith("★ Beta") and "评分 25" in lines[0] and "可达 2/3" in lines[0]
-    assert lines[1].startswith("  Alpha") and "评分 40" in lines[1]
-    assert "ritpz90009" not in text  # 默认只显示网关一行
+    assert win.scroll.winfo_ismapped()
+    rows = win.table_text()
+    names = [r[0] for r in rows]
+    assert "ATAS 节点" in names and "Rithmic 网关" in names
+    # Rithmic 区：Beta 评分 25 排第一，可达 2/3；默认不展开每个地址
+    rith_start = names.index("Rithmic 网关")
+    rith_rows = [r for r in rows[rith_start + 1:] if r[0] and r[0] != "节点"]
+    assert rith_rows[0][0] == "Beta" and rith_rows[0][7] == "25" and "可达 2/3" in rith_rows[0][8]
+    assert "推荐" in rith_rows[0][8]
+    assert rith_rows[1][0] == "Alpha" and rith_rows[1][7] == "40"
+    assert not any("ritpz90009" in c for r in rows for c in r)
     win.show_all.set(True)
-    win._paint_rithmic()
-    text = win.rithmic_text()
-    assert "许可服务器 ritpz90009.rithmic.com:56000  DNS 解析失败" in text
-    assert "域名服务器 ritpz01004.01.rithmic.com:65000 → 203.0.113.3  TCP 100 ms" in text
+    win._paint_table()
+    flat = " | ".join(c for r in win.table_text() for c in r)
+    assert "许可服务器" in flat and "ritpz90009.rithmic.com:56000" in flat and "DNS 解析失败" in flat
+    assert "域名服务器" in flat and "ritpz01004.01.rithmic.com:65000 → 203.0.113.3" in flat
+    assert "100 ms" in flat
     best = win.best.cget("text")
     assert "推荐节点：R2（65.21.32.251）" in best and "推荐 Rithmic 网关：Beta（ritpz90002.rithmic.com:63100）" in best
     assert "DNS 解析失败：ritpz90009.rithmic.com" in win.notes.cget("text")
@@ -412,7 +419,8 @@ def test_nodetest_all_mode_runs_atas_then_rithmic_gateways(app):
     win._mode_changed()
     win.start()
     assert _wait(app, lambda: _done(win))
-    assert not win.table.winfo_ismapped() and win.rframe.winfo_ismapped()
+    assert win.scroll.winfo_ismapped()
+    assert "ATAS 节点" not in [r[0] for r in win.table_text()]
     assert win.report is None and win.rreport is not None
     assert saved[1][0] is None
     data = nodetest.merge_last(nodetest.merge_last(None, *saved[0]), *saved[1])
@@ -428,12 +436,13 @@ def test_nodetest_rithmic_fake_ip_is_flagged(app):
     app.open_nodetest()
     win = app.nodewin
     assert _wait(app, lambda: _done(win))
-    lines = [x for x in win.rithmic_text().splitlines() if x.strip()]
-    alpha = next(x for x in lines if "Alpha" in x)
-    assert "⚠ 可能被代理" in alpha
+    rows = win.table_text()
+    alpha = next(r for r in rows if r[0] == "Alpha")
+    assert "⚠ 可能被代理" in alpha[8]
     win.show_all.set(True)
-    win._paint_rithmic()
-    assert "ritpz90001.rithmic.com:63100 → 198.18.0.7" in win.rithmic_text()
+    win._paint_table()
+    flat = " | ".join(c for r in win.table_text() for c in r)
+    assert "ritpz90001.rithmic.com:63100 → 198.18.0.7" in flat
     notes = win.notes.cget("text")
     assert "结果可能被代理/TUN 干扰" in notes and "198.18.0.0/15" in notes and "*.rithmic.com" in notes
     win.close()

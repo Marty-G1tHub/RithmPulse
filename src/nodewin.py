@@ -1,6 +1,7 @@
-"""节点测速窗口（1.0.4 起；1.0.5 加 Rithmic 网关）。测量在后台线程里跑，界面不卡；关窗即取消。
+"""节点测速窗口（1.0.4 起；1.0.5 加 Rithmic 网关；1.0.6 统一表格样式）。
 
-模式：ATAS 节点 / Rithmic 网关 / 全部（先 ATAS 后 Rithmic，串行，互不干扰）。只读建议，不改 ATAS 设置。
+ATAS 节点和 Rithmic 网关共用同一套表格：相同列、字体、行高、内边距和颜色。
+模式：ATAS 节点 / Rithmic 网关 / 全部（先 ATAS 后 Rithmic，串行）。只读建议，不改 ATAS 设置。
 """
 from __future__ import annotations
 
@@ -15,9 +16,14 @@ import rithmictest
 import uistate
 from theme import ACCENT, ACCENT_SOFT, BG, FAINT, INK, MUTED, OK, SELECT, SURFACE, UPDATE, Hairline, font_cjk, font_mono
 
-COLUMNS = ("节点", "IP", "平均 ping", "最小", "最大", "丢包", "TCP", "评分", "")
+# 两种结果共用同一组列：Rithmic 的“地址”是网关服务器 host:port，“丢包”在无 ping 时显示 TCP 失败率
+COLUMNS = ("节点", "地址", "平均 ping", "最小", "最大", "丢包", "TCP", "评分", "")
 READ_ONLY = "只读建议：不会修改 ATAS 的任何设置，换节点 / 网关请在 ATAS 里自己选。"
 MODES = (("atas", "ATAS 节点"), ("rithmic", "Rithmic 网关"), ("all", "全部"))
+BODY_FONT = 9
+HEAD_FONT = 9
+NOTE_FONT = 9
+BEST_FONT = 11
 
 
 def default_tools() -> dict:
@@ -28,7 +34,7 @@ def default_tools() -> dict:
         "resolver": nodetest.resolve,
         "gap": 0.1,
         "save": nodetest.save_last,
-        "gateways": None,  # None = 内置的 Rithmic 网关列表
+        "gateways": None,
         "workers": rithmictest.WORKERS,
         "mode": "all",
     }
@@ -45,7 +51,7 @@ class NodeTestWindow:
         self.win.title("节点测速 · RithmPulse")
         self.win.configure(bg=BG)
         self.win.geometry(f"{uistate.scale(900, dpi)}x{uistate.scale(640, dpi)}")
-        self.win.minsize(uistate.scale(600, dpi), uistate.scale(420, dpi))
+        self.win.minsize(uistate.scale(640, dpi), uistate.scale(420, dpi))
         self.win.protocol("WM_DELETE_WINDOW", self.close)
         self.win.bind("<Escape>", lambda e: self.close())
         self.win.bind("<F5>", lambda e: self.start())
@@ -55,7 +61,7 @@ class NodeTestWindow:
         self.poll_id = None
         self.closed = False
         self.config: nodetest.Config | None = None
-        self.rows: list = []  # 当前显示的 NodeResult（测试中按节点顺序，完成后按评分）
+        self.rows: list = []
         self.stages: list[str] = []
         self.report: nodetest.Report | None = None
         self.rreport: rithmictest.RithmicReport | None = None
@@ -64,6 +70,7 @@ class NodeTestWindow:
         self.mode = tk.StringVar(self.win, value=self.tools.get("mode") or "all")
         self.rping = tk.BooleanVar(self.win, value=False)
         self.show_all = tk.BooleanVar(self.win, value=False)
+        self._wheel_pending = 0
         self._build()
         self.start()
 
@@ -85,13 +92,14 @@ class NodeTestWindow:
             b.pack(side="left", padx=(0, 10))
             self.mode_buttons.append(b)
         self.rping_box = tk.Checkbutton(opts, text="Rithmic 也 ping", variable=self.rping, bg=BG, fg=MUTED,
-                                        selectcolor=SURFACE, activebackground=BG, font=font_cjk(9), highlightthickness=0)
+                                        selectcolor=SURFACE, activebackground=BG, font=font_cjk(NOTE_FONT),
+                                        highlightthickness=0)
         self.rping_box.pack(side="left", padx=(14, 0))
-        self.show_all_box = tk.Checkbutton(opts, text="显示每个地址", variable=self.show_all, command=self._paint_rithmic,
-                                           bg=BG, fg=MUTED, selectcolor=SURFACE, activebackground=BG, font=font_cjk(9),
-                                           highlightthickness=0)
+        self.show_all_box = tk.Checkbutton(opts, text="显示每个地址", variable=self.show_all,
+                                           command=self._paint_table, bg=BG, fg=MUTED, selectcolor=SURFACE,
+                                           activebackground=BG, font=font_cjk(NOTE_FONT), highlightthickness=0)
         self.show_all_box.pack(side="left", padx=(8, 0))
-        self.params = tk.Label(win, text="", bg=BG, fg=FAINT, font=font_cjk(9), anchor="w", justify="left")
+        self.params = tk.Label(win, text="", bg=BG, fg=FAINT, font=font_cjk(NOTE_FONT), anchor="w", justify="left")
         self.params.pack(fill="x", padx=24)
         Hairline(win).pack(fill="x", pady=(8, 0))
 
@@ -109,154 +117,294 @@ class NodeTestWindow:
         wrap = uistate.scale(840, self.dpi)
         self.summary = tk.Frame(win, bg=BG)
         self.summary.pack(side="bottom", fill="x", padx=24, pady=(4, 0))
-        self.best = tk.Label(self.summary, text="", bg=BG, fg=ACCENT, font=font_cjk(11), anchor="w", justify="left",
-                             wraplength=wrap)
+        self.best = tk.Label(self.summary, text="", bg=BG, fg=ACCENT, font=font_cjk(BEST_FONT), anchor="w",
+                             justify="left", wraplength=wrap)
         self.best.pack(fill="x")
-        self.reason = tk.Label(self.summary, text="", bg=BG, fg=MUTED, font=font_cjk(9), anchor="w", justify="left",
-                               wraplength=wrap)
+        self.reason = tk.Label(self.summary, text="", bg=BG, fg=MUTED, font=font_cjk(NOTE_FONT), anchor="w",
+                               justify="left", wraplength=wrap)
         self.reason.pack(fill="x")
-        self.notes = tk.Label(self.summary, text="", bg=BG, fg=UPDATE, font=font_cjk(9), anchor="w", justify="left",
-                              wraplength=wrap)
+        self.notes = tk.Label(self.summary, text="", bg=BG, fg=UPDATE, font=font_cjk(NOTE_FONT), anchor="w",
+                              justify="left", wraplength=wrap)
         self.notes.pack(fill="x", pady=(4, 0))
 
-        self.table = tk.Frame(win, bg=SURFACE)
-        self.rframe = tk.Frame(win, bg=SURFACE)
-        self.rtext = tk.Text(self.rframe, bg=SURFACE, fg=INK, font=font_mono(9), relief="flat", wrap="none",
-                             height=12, padx=8, pady=6, cursor="arrow", highlightthickness=0)
-        bar = tk.Scrollbar(self.rframe, orient="vertical", command=self.rtext.yview)
-        hbar = tk.Scrollbar(self.rframe, orient="horizontal", command=self.rtext.xview)
-        self.rtext.configure(yscrollcommand=bar.set, xscrollcommand=hbar.set)
-        bar.pack(side="right", fill="y")
-        hbar.pack(side="bottom", fill="x")
-        self.rtext.pack(side="left", fill="both", expand=True)
-        self.rtext.tag_configure("head", foreground=INK, font=font_cjk(10))
-        self.rtext.tag_configure("best", background=ACCENT_SOFT, foreground=ACCENT)
-        self.rtext.tag_configure("muted", foreground=MUTED)
-        self.rtext.tag_configure("warn", foreground=UPDATE)
-        self.rtext.configure(state="disabled")
-        self._layout()
+        # 结果区：可滚动的共用表格（ATAS / Rithmic 同一套单元格）
+        self.scroll = tk.Frame(win, bg=SURFACE)
+        self.scroll.pack(fill="both", expand=True, padx=24, pady=(10, 6))
+        self.vbar = tk.Scrollbar(self.scroll, orient="vertical")
+        self.vbar.pack(side="right", fill="y")
+        self.canvas = tk.Canvas(self.scroll, bg=SURFACE, highlightthickness=0, bd=0,
+                                yscrollcommand=self.vbar.set)
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.vbar.configure(command=self.canvas.yview)
+        self.table = tk.Frame(self.canvas, bg=SURFACE)
+        self._table_id = self.canvas.create_window((0, 0), window=self.table, anchor="nw")
+        self.table.bind("<Configure>", self._sync_scroll)
+        self.canvas.bind("<Configure>", self._sync_scroll)
+        for w in (self.canvas, self.table, self.scroll):
+            w.bind("<MouseWheel>", self._on_wheel)
+            w.bind("<Button-4>", self._on_wheel)
+            w.bind("<Button-5>", self._on_wheel)
 
-    def _layout(self) -> None:
+        # 兼容旧测试：rframe 指向滚动区；Rithmic 不再用独立 Text
+        self.rframe = self.scroll
+        self.rtext = None
+
+    def _sync_scroll(self, _event=None) -> None:
         if self.closed:
             return
-        mode = self.running_mode or self.mode.get()
-        self.table.pack_forget()
-        self.rframe.pack_forget()
-        if mode in ("atas", "all"):
-            self.table.pack(fill="x", padx=24, pady=(10, 6))
-        if mode in ("rithmic", "all"):
-            self.rframe.pack(fill="both", expand=True, padx=24, pady=(6, 6))
+        self.canvas.configure(scrollregion=self.canvas.bbox("all"))
+        width = self.canvas.winfo_width()
+        if width > 1:
+            self.canvas.itemconfigure(self._table_id, width=width)
+
+    def _on_wheel(self, event) -> str:
+        if self.closed:
+            return "break"
+        if getattr(event, "num", None) == 4:
+            delta = 120
+        elif getattr(event, "num", None) == 5:
+            delta = -120
+        else:
+            delta = int(getattr(event, "delta", 0) or 0)
+        steps, self._wheel_pending = uistate.wheel_steps(self._wheel_pending, delta)
+        if steps:
+            self.canvas.yview_scroll(steps, "units")
+        return "break"
+
+    def _layout(self) -> None:
+        """1.0.6 起只有一张表，模式只影响画什么，不再拆两个可视区域。"""
+        if self.closed:
+            return
+        # scroll 始终占满；空模式也不拆掉，避免布局抖动
 
     def _mode_changed(self) -> None:
         if self.closed:
             return
         if not (self.thread and self.thread.is_alive()):
-            self._layout()
+            self._paint_table()
 
-    def _cell(self, row: int, col: int, text: str, fg: str, bg: str, mono: bool = False) -> None:
-        tk.Label(self.table, text=text, bg=bg, fg=fg, font=font_mono(9) if mono else font_cjk(9),
-                 anchor="e" if 2 <= col <= 7 else "w", padx=8, pady=3).grid(row=row, column=col, sticky="ew")
+    def _cell(self, row: int, col: int, text: str, fg: str, bg: str, mono: bool = False,
+              span: int = 1, anchor: str | None = None, wrap: int = 0) -> None:
+        if anchor is None:
+            anchor = "e" if 2 <= col <= 7 else "w"
+        kw = {}
+        if wrap:
+            kw["wraplength"] = wrap
+            if anchor == "w":
+                kw["justify"] = "left"
+        lbl = tk.Label(self.table, text=text, bg=bg, fg=fg,
+                       font=font_mono(BODY_FONT) if mono else font_cjk(BODY_FONT),
+                       anchor=anchor, padx=8, pady=3, **kw)
+        lbl.grid(row=row, column=col, columnspan=span, sticky="ew")
+
+    def _header_row(self, row: int, tcp_label: str = "TCP") -> int:
+        for col, name in enumerate(COLUMNS):
+            self._cell(row, col, tcp_label if name == "TCP" else name, FAINT, SURFACE)
+            self.table.grid_columnconfigure(col, weight=1 if col == len(COLUMNS) - 1 else 0)
+        return row + 1
+
+    def _section_row(self, row: int, title: str) -> int:
+        self._cell(row, 0, title, FAINT, SURFACE, span=len(COLUMNS), anchor="w")
+        return row + 1
+
+    # ------------------------------------------------------------ 行数据 → 单元格
+    @staticmethod
+    def _addr(host: str, ip: str | None, port: int | None = None) -> str:
+        base = f"{host}:{port}" if port is not None else host
+        if not ip or ip == host:
+            return base
+        return f"{base} → {ip}"
+
+    @staticmethod
+    def _tcp_text(r: nodetest.NodeResult | None) -> str:
+        if r is None:
+            return "—"
+        if r.tcp:
+            return f"{r.tcp_avg:g} ms"
+        if r.tcp_sent:
+            return r.tcp_error or "失败"
+        if r.error:
+            return "—"
+        return "—"
+
+    @staticmethod
+    def _ping_cells(r: nodetest.NodeResult | None) -> tuple[str, str, str, str]:
+        if r is None or not r.ping_sent:
+            return "—", "—", "—", "—"
+        return (nodetest.fmt_ms(r.avg_ping), nodetest.fmt_ms(r.min_ping), nodetest.fmt_ms(r.max_ping),
+                nodetest.fmt_pct(r.loss))
+
+    def _paint_atas_row(self, row: int, r: nodetest.NodeResult, stage: str = "",
+                        best: nodetest.NodeResult | None = None, done: bool = False) -> int:
+        is_best = done and r is best
+        bg = ACCENT_SOFT if is_best else SURFACE
+        fg = ACCENT if is_best else INK
+        if done:
+            tail = "推荐" if is_best else (r.error or ("TCP 连不上" if not r.tcp and r.tcp_sent else ""))
+        else:
+            tail = stage
+        if done and r.proxy:
+            tail = (tail + " " if tail else "") + "⚠ 可能被代理"
+        avg, mn, mx, loss = self._ping_cells(r)
+        values = [
+            r.name, self._addr(r.host, r.ip),
+            avg, mn, mx, loss,
+            self._tcp_text(r),
+            nodetest.fmt_score(r) if done else "",
+            tail,
+        ]
+        addr_wrap = uistate.scale(260, self.dpi)
+        note_wrap = uistate.scale(220, self.dpi)
+        for col, value in enumerate(values):
+            color = fg
+            if col == 8 and not is_best:
+                color = UPDATE if done and value else MUTED
+            if col == 8 and done and r.proxy:
+                color = UPDATE
+            wrap = addr_wrap if col == 1 else (note_wrap if col == 8 else 0)
+            self._cell(row, col, value, color, bg, mono=2 <= col <= 7, wrap=wrap)
+        return row + 1
+
+    def _paint_gateway_row(self, row: int, g: rithmictest.GatewayResult,
+                           best: rithmictest.GatewayResult | None) -> int:
+        b = g.broker
+        is_best = g is best
+        bg = ACCENT_SOFT if is_best else SURFACE
+        fg = ACCENT if is_best else INK
+        if b is None:
+            addr = "没有网关服务器地址"
+            ping = ("—", "—", "—", "—")
+            tcp = "—"
+            loss = "—"
+        else:
+            # 汇总行只写 host:port，IP 放到展开的地址行，避免长域名把列撑出窗口
+            addr = f"{b.host}:{b.port}"
+            if b.ping_sent:
+                ping = self._ping_cells(b)
+                loss = ping[3]
+            else:
+                ping = ("—", "—", "—", "—")
+                # 无 ICMP 时这一列改显示网关服务器的 TCP 失败率，对应 ATAS 的“丢包”
+                loss = nodetest.fmt_pct(b.tcp_fail) if b.tcp_sent else "—"
+                if b.tcp_sent and b.tcp_fail:
+                    loss = f"失败 {loss}"
+                elif b.tcp_sent:
+                    loss = "0%"
+            tcp = self._tcp_text(b)
+            if b.error and not b.tcp_sent:
+                tcp = "DNS 失败" if "DNS" in (b.error or "") else "—"
+                loss = "—"
+        tail_parts = []
+        if is_best:
+            tail_parts.append("推荐")
+        tail_parts.append(f"可达 {g.reachable}/{g.total}")
+        if g.fastest is not None:
+            tail_parts.append(f"最快 {nodetest.fmt_ms(g.fastest)}")
+        if g.proxy:
+            tail_parts.append("⚠ 可能被代理")
+        elif g.score >= rithmictest.UNUSABLE and not is_best:
+            if b is not None and b.error:
+                tail_parts.append(b.error)
+            elif b is not None and b.tcp_sent and not b.tcp:
+                tail_parts.append("TCP 连不上")
+        tail = " · ".join(tail_parts)
+        values = [
+            g.name, addr,
+            ping[0], ping[1], ping[2], loss, tcp,
+            rithmictest.fmt_score(g),
+            tail,
+        ]
+        addr_wrap = uistate.scale(260, self.dpi)
+        note_wrap = uistate.scale(220, self.dpi)
+        for col, value in enumerate(values):
+            color = fg
+            if col == 8 and not is_best:
+                color = UPDATE if ("⚠" in value or "连不上" in value or "DNS" in value) else MUTED
+            if col == 8 and g.proxy:
+                color = UPDATE
+            wrap = addr_wrap if col == 1 else (note_wrap if col == 8 else 0)
+            self._cell(row, col, value, color, bg, mono=2 <= col <= 7, wrap=wrap)
+        return row + 1
+
+    def _paint_endpoint_row(self, row: int, e: rithmictest.Endpoint, r: nodetest.NodeResult) -> int:
+        roles = "/".join(rithmictest.ROLE_NAMES.get(x, x) for x in e.roles)
+        name = f"  {roles}"
+        addr = self._addr(e.host, r.ip, e.port)
+        if r.ping_sent:
+            ping = self._ping_cells(r)
+            loss = ping[3]
+        else:
+            ping = ("—", "—", "—", "—")
+            if r.error:
+                loss = "—"
+            elif r.tcp_sent:
+                loss = f"失败 {nodetest.fmt_pct(r.tcp_fail)}" if r.tcp_fail else "0%"
+            else:
+                loss = "—"
+        tcp = self._tcp_text(r)
+        if r.error:
+            tcp = r.error if not r.tcp_sent else tcp
+        tail = ""
+        if r.proxy:
+            tail = f"⚠ {r.proxy}"
+        elif r.error:
+            tail = r.error
+        elif r.tcp_sent and not r.tcp:
+            tail = r.tcp_error or "TCP 连不上"
+        bad = bool(r.error or (r.tcp_sent and not r.tcp) or r.proxy)
+        fg = UPDATE if bad else MUTED
+        values = [name, addr, ping[0], ping[1], ping[2], loss, tcp, "", tail]
+        addr_wrap = uistate.scale(260, self.dpi)
+        note_wrap = uistate.scale(220, self.dpi)
+        for col, value in enumerate(values):
+            wrap = addr_wrap if col == 1 else (note_wrap if col == 8 else 0)
+            self._cell(row, col, value, fg if col in (0, 1, 8) else MUTED, SURFACE,
+                       mono=2 <= col <= 7, wrap=wrap)
+        return row + 1
 
     def _paint_table(self) -> None:
-        for child in self.table.winfo_children():
-            child.destroy()
-        cfg = self.config
-        ports = {n.port for n in cfg.nodes} if cfg else {nodetest.PORT}
-        tcp_head = f"TCP {ports.pop()}" if len(ports) == 1 else "TCP"
-        for col, name in enumerate(COLUMNS):
-            self._cell(0, col, tcp_head if name == "TCP" else name, FAINT, SURFACE)
-            # 多余的宽度给最后的说明列；窗口太窄时也是它先被压缩，IP 和数字列保持完整
-            self.table.grid_columnconfigure(col, weight=1 if col == len(COLUMNS) - 1 else 0)
-        best = self.report.best if self.report else None
-        for i, r in enumerate(self.rows, start=1):
-            is_best = r is best
-            bg = ACCENT_SOFT if is_best else SURFACE
-            fg = ACCENT if is_best else INK
-            if self.report:
-                tail = "推荐" if is_best else (r.error or ("TCP 连不上" if not r.tcp and r.tcp_sent else ""))
-            else:
-                tail = self.stages[i - 1] if i - 1 < len(self.stages) else ""
-            ip = r.host if not r.ip or r.ip == r.host else f"{r.host} → {r.ip}"
-            if r.tcp:
-                tcp = f"{r.tcp_avg:g} ms"
-            elif r.tcp_sent:
-                tcp = r.tcp_error or "失败"
-            else:
-                tcp = "—"
-            values = [
-                r.name, ip,
-                nodetest.fmt_ms(r.avg_ping), nodetest.fmt_ms(r.min_ping), nodetest.fmt_ms(r.max_ping),
-                nodetest.fmt_pct(r.loss) if r.ping_sent else "—",
-                tcp,
-                nodetest.fmt_score(r) if self.report else "",
-                tail,
-            ]
-            for col, value in enumerate(values):
-                color = fg
-                if col == 8 and not is_best:
-                    color = UPDATE if self.report and value else MUTED
-                if col == 8 and r.proxy and self.report:
-                    value = (value + " " if value else "") + "⚠ 可能被代理"
-                    color = UPDATE
-                self._cell(i, col, value, color, bg, mono=2 <= col <= 7)
-
-    # ------------------------------------------------------------ Rithmic 结果
-    @staticmethod
-    def _endpoint_tcp(r) -> str:
-        if r.error:
-            return r.error
-        if r.tcp:
-            return f"TCP {r.tcp_avg:g} ms" + (f"（失败 {nodetest.fmt_pct(r.tcp_fail)}）" if r.tcp_fail else "")
-        if r.tcp_sent:
-            return f"TCP {r.tcp_error or '失败'}"
-        return "未测"
-
-    def rithmic_lines(self) -> list[tuple[str, str]]:
-        """Rithmic 结果的每一行（文字, 样式）。按网关分组，推荐的网关在最前面。"""
-        rep = self.rreport
-        if rep is None:
-            return [(self.rprogress or "等待…", "muted")]
-        lines: list[tuple[str, str]] = []
-        best = rep.best
-        for g in rep.gateways:
-            b = g.broker
-            mark = "★ " if g is best else "  "
-            name = f"{mark}{g.name}"
-            score = rithmictest.fmt_score(g)
-            if b is None:
-                server = "没有网关服务器地址"
-            else:
-                server = f"{b.host}:{b.port}  {self._endpoint_tcp(b)}"  # IP 在“显示每个地址”里
-            ping = f"  ping {b.avg_ping:g} ms" if b is not None and b.avg_ping is not None else ""
-            fast = nodetest.fmt_ms(g.fastest)
-            med = nodetest.fmt_ms(g.median)
-            text = (f"{name:<23}评分 {score:<6}{server}{ping}"
-                    f"  ·  可达 {g.reachable}/{g.total} · 最快 {fast} / 中位 {med} ms")
-            if g.proxy:
-                text += "  ⚠ 可能被代理"
-            style = "best" if g is best else ("warn" if g.score >= rithmictest.UNUSABLE or g.proxy else "head")
-            lines.append((text, style))
-            if self.show_all.get():
-                for e, r in g.endpoints:
-                    roles = "/".join(rithmictest.ROLE_NAMES.get(x, x) for x in e.roles)
-                    ip = f" → {r.ip}" if r.ip else ""
-                    ping = f"  ping {r.avg_ping:g} ms" if r.avg_ping is not None else ""
-                    warn = f"  ⚠ {r.proxy}" if r.proxy else ""
-                    bad = bool(r.error or (r.tcp_sent and not r.tcp) or r.proxy)
-                    lines.append((f"      {roles} {e.host}:{e.port}{ip}  {self._endpoint_tcp(r)}{ping}{warn}",
-                                  "warn" if bad else "muted"))
-        return lines
-
-    def _paint_rithmic(self) -> None:
         if self.closed:
             return
-        top = self.rtext.yview()[0]
-        self.rtext.configure(state="normal")
-        self.rtext.delete("1.0", "end")
-        for text, style in self.rithmic_lines():
-            self.rtext.insert("end", text + "\n", style)
-        self.rtext.configure(state="disabled")
-        self.rtext.yview_moveto(top)
+        for child in self.table.winfo_children():
+            child.destroy()
+        mode = self.running_mode or (self.mode.get() if self.mode is not None else "all")
+        row = 0
+        show_atas = mode in ("atas", "all")
+        show_rith = mode in ("rithmic", "all")
+
+        if show_atas:
+            if mode == "all":
+                row = self._section_row(row, "ATAS 节点")
+            cfg = self.config
+            ports = {n.port for n in cfg.nodes} if cfg else {nodetest.PORT}
+            tcp_head = f"TCP {ports.pop()}" if len(ports) == 1 else "TCP"
+            row = self._header_row(row, tcp_head)
+            best = self.report.best if self.report else None
+            done = self.report is not None
+            if self.rows:
+                for i, r in enumerate(self.rows):
+                    stage = self.stages[i] if i < len(self.stages) else ""
+                    row = self._paint_atas_row(row, r, stage, best, done)
+            elif done:
+                row = self._section_row(row, "（无 ATAS 结果）")
+
+        if show_rith:
+            if mode == "all":
+                row = self._section_row(row, "Rithmic 网关")
+            row = self._header_row(row, "TCP")
+            if self.rreport is None:
+                msg = self.rprogress or "等待…"
+                self._cell(row, 0, msg, MUTED, SURFACE, span=len(COLUMNS))
+                row += 1
+            else:
+                best = self.rreport.best
+                for g in self.rreport.gateways:
+                    row = self._paint_gateway_row(row, g, best)
+                    if self.show_all.get():
+                        for e, r in g.endpoints:
+                            row = self._paint_endpoint_row(row, e, r)
+        self.win.update_idletasks()
+        self._sync_scroll()
 
     # ------------------------------------------------------------ 运行
     def start(self) -> None:
@@ -267,7 +415,7 @@ class NodeTestWindow:
         self._layout()
         try:
             self.config = self.tools["load_config"]()
-        except Exception as exc:  # 配置坏了也要能测
+        except Exception as exc:
             diag.error("nodetest.config", exc)
             self.config = nodetest.Config(list(nodetest.DEFAULT_NODES))
         cfg = self.config
@@ -292,11 +440,8 @@ class NodeTestWindow:
         for b in (*self.mode_buttons, self.rping_box):
             b.configure(state="disabled")
         self._paint_table()
-        self._paint_rithmic()
         self.cancel_event = threading.Event()
         self.events = queue.Queue()
-        # 线程只拿到 tools 和队列，不引用窗口本身：否则窗口对象可能在后台线程里被回收，
-        # Tk 变量的析构跑在错误的线程上会让 Tcl 直接崩溃
         args = (dict(self.tools), cfg, mode, self.rping.get(), self.cancel_event, self.events)
         self.thread = threading.Thread(target=NodeTestWindow._work, args=args, daemon=True)
         self.thread.start()
@@ -338,7 +483,7 @@ class NodeTestWindow:
         self.poll_id = None
         if self.closed:
             return
-        changed = rchanged = False
+        changed = False
         try:
             while True:
                 event = self.events.get_nowait()
@@ -355,15 +500,15 @@ class NodeTestWindow:
                     changed = True
                     self._show_atas(event[1])
                 elif kind == "rprogress":
-                    rchanged = True
+                    changed = True
                     _, done, total, text = event
                     self.rprogress = f"Rithmic 测速中… {done}/{total}  {text}"
                     self.status.configure(text=f"Rithmic 测速中…（{done}/{total}）")
                 elif kind == "rithmic":
-                    rchanged = True
+                    changed = True
                     self.rreport = event[1]
                 elif kind == "done":
-                    changed = rchanged = True
+                    changed = True
                     self._finish()
                 else:
                     self.status.configure(text=f"测速出错：{event[1]}", fg=UPDATE)
@@ -372,8 +517,6 @@ class NodeTestWindow:
             pass
         if changed and not self.closed:
             self._paint_table()
-        if (changed or rchanged) and not self.closed:
-            self._paint_rithmic()
             self._paint_summary()
         running = self.thread is not None and self.thread.is_alive()
         if not self.closed and (running or not self.events.empty()):
@@ -429,9 +572,7 @@ class NodeTestWindow:
         if self.on_done:
             self.on_done(report, rrep)
 
-    # ------------------------------------------------------------ 关闭
     def close(self) -> None:
-        """关窗即取消：后台线程在下一次 ping / TCP 之间看到取消就退出，最多再等一个超时。"""
         if self.closed:
             return
         self.closed = True
@@ -446,7 +587,6 @@ class NodeTestWindow:
             self.win.destroy()
         except tk.TclError:
             pass
-        # Tk 变量在主线程里释放：留到循环垃圾回收时，可能在测速的工作线程里析构，Tcl 会报错甚至崩溃
         self.mode = self.rping = self.show_all = None
 
     def lift(self) -> None:
@@ -458,13 +598,61 @@ class NodeTestWindow:
             pass
 
     def table_text(self) -> list[list[str]]:
-        """表格当前显示的文字（测试用）。"""
+        """表格当前显示的文字（测试用）。含分区标题行（只有第 0 列有字）。"""
         grid: dict[tuple[int, int], str] = {}
+        spans: dict[tuple[int, int], int] = {}
         for child in self.table.winfo_children():
             info = child.grid_info()
-            grid[(int(info["row"]), int(info["column"]))] = child.cget("text")
+            r, c = int(info["row"]), int(info["column"])
+            grid[(r, c)] = child.cget("text")
+            spans[(r, c)] = int(info.get("columnspan") or 1)
         rows = max((r for r, _ in grid), default=-1) + 1
-        return [[grid.get((r, c), "") for c in range(len(COLUMNS))] for r in range(rows)]
+        out = []
+        for r in range(rows):
+            line = [""] * len(COLUMNS)
+            for c in range(len(COLUMNS)):
+                if (r, c) in grid:
+                    line[c] = grid[(r, c)]
+            out.append(line)
+        return out
 
     def rithmic_text(self) -> str:
-        return self.rtext.get("1.0", "end")
+        """兼容测试：把 Rithmic 相关行拼成可读文本。"""
+        rows = self.table_text()
+        lines = []
+        in_rith = False
+        mode = self.running_mode or (self.mode.get() if self.mode is not None else "")
+        if mode == "rithmic":
+            in_rith = True
+        for row in rows:
+            name = row[0]
+            if name == "Rithmic 网关":
+                in_rith = True
+                continue
+            if name == "ATAS 节点":
+                in_rith = False
+                continue
+            if name in COLUMNS or name == "TCP" or name.startswith("TCP "):
+                continue
+            if not in_rith and mode != "rithmic":
+                # 分区标题之后才算；纯 rithmic 模式没有分区
+                if mode == "all":
+                    continue
+            if not name and not any(row):
+                continue
+            # 表头行：第一列是“节点”
+            if name == "节点":
+                continue
+            addr = row[1]
+            score = row[7]
+            tcp = row[6]
+            note = row[8]
+            if name.startswith("  "):
+                lines.append(f"{name.strip()} {addr}  {tcp}{('  ' + note) if note else ''}".rstrip())
+            else:
+                mark = "★ " if "推荐" in note else "  "
+                bits = [f"{mark}{name}", f"评分 {score}" if score else "", addr, f"TCP {tcp}" if tcp and tcp != "—" else tcp]
+                if note:
+                    bits.append(note)
+                lines.append("  ".join(x for x in bits if x))
+        return "\n".join(lines) + ("\n" if lines else "")
