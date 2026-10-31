@@ -81,8 +81,7 @@ class NodeTestWindow:
         self.rerun = tk.Button(foot, text="重新测速", command=self.start, relief="flat", bg=ACCENT_SOFT, fg=ACCENT,
                                font=font_cjk(10), padx=14, cursor="hand2")
         self.rerun.pack(side="right", padx=(0, 10))
-        where = str(nodetest.config_path()).replace("/", "\\")
-        tk.Label(foot, text=f"{READ_ONLY}\n节点列表：{where}", bg=BG, fg=FAINT, font=font_cjk(8),
+        tk.Label(foot, text=READ_ONLY, bg=BG, fg=FAINT, font=font_cjk(8),
                  anchor="w", justify="left").pack(side="left")
 
     def _cell(self, row: int, col: int, text: str, fg: str, bg: str, mono: bool = False) -> None:
@@ -140,11 +139,11 @@ class NodeTestWindow:
             self.config = self.tools["load_config"]()
         except Exception as exc:  # 配置坏了也要能测
             diag.error("nodetest.config", exc)
-            self.config = nodetest.Config(list(nodetest.DEFAULT_NODES), warning=f"读取节点列表出错：{exc}")
+            self.config = nodetest.Config(list(nodetest.DEFAULT_NODES))
         cfg = self.config
         self.params.configure(
             text=f"每个节点 ping {cfg.ping_count} 次 · TCP 连接 {cfg.tcp_count} 次 · 超时 {cfg.timeout_ms} ms"
-                 f" · 节点来自 {cfg.source} · 评分越低越好")
+                 " · 评分越低越好")
         self.rows = [nodetest.NodeResult(n.name, n.host, n.port) for n in cfg.nodes]
         self.stages = ["等待"] * len(self.rows)
         self.report = None

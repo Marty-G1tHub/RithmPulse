@@ -10,9 +10,10 @@
 - ping 用 Windows `IcmpSendEcho`（iphlpapi），不需要管理员，不调用 `ping.exe`；TCP 用套接字和单调时钟计时；全部是 Python 标准库
 - ICMP 被拦时不再只说“没有可用节点”：所有节点都收不到 ping 时只按 TCP 评分（`TCP 平均 + 失败% × 20`）并说明；个别节点 ping 不通但 TCP 能连时按 `5000 + TCP 平均` 排在能 ping 通的节点之后
 - 节点解析到 fake-ip 网段、TCP 握手不到 2 ms、或 TCP 明显快于 ping 时，提示“结果可能被代理/TUN 干扰”，建议关掉 TUN 或把节点 IP 设为直连
-- 节点列表可以用 `%LOCALAPPDATA%\RithmPulse\nodes.json` 覆盖（格式见 README），写错时退回内置节点并写明原因
+- 节点列表（F2 / E2 / R2 / T2，端口 6450）内置在程序里，仍是单文件 exe，不读外部配置文件
 - 详情新增“上次节点测速”，显示推荐节点、时间和原因（保存在 `nodetest.json`）
 - 只读建议：不修改 ATAS 的任何设置
+- README 首页去掉“与旧版 RithmicWatch 的关系”一节（兼容用的运行时名字在代码里保持不变）
 
 ## 1.0.3.0 — 2026-10-30
 

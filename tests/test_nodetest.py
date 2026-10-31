@@ -1,4 +1,4 @@
-"""1.0.4 节点测速：评分与脚本一致、排序、ICMP 被拦截时的处理、代理/TUN 判断、nodes.json 解析。"""
+"""1.0.4 节点测速：评分与脚本一致、排序、ICMP 被拦截时的处理、代理/TUN 判断、内置节点列表。"""
 import json
 import socket
 import threading
@@ -168,49 +168,18 @@ def test_resolve_failure_is_reported():
     assert report.results[0].error.startswith("解析失败") and report.best is None
 
 
-# ---------------------------------------------------------------- nodes.json
+# ---------------------------------------------------------------- 内置节点
 
 
-def test_config_defaults_when_missing(tmp_path):
-    cfg = nodetest.load_config(tmp_path / "nodes.json")
+def test_nodes_are_built_in_and_external_file_is_ignored(tmp_path, monkeypatch):
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path))
+    (tmp_path / "RithmPulse").mkdir()
+    (tmp_path / "RithmPulse" / "nodes.json").write_text(json.dumps([{"name": "X", "host": "1.2.3.4"}]), encoding="utf-8")
+    cfg = nodetest.load_config()
     assert [n.name for n in cfg.nodes] == ["F2", "E2", "R2", "T2"]
     assert cfg.nodes[0] == Node("F2", "51.178.130.10", 6450)
     assert (cfg.ping_count, cfg.tcp_count, cfg.timeout_ms, cfg.warning) == (10, 3, 1500, "")
-
-
-def test_config_object_form(tmp_path):
-    path = tmp_path / "nodes.json"
-    path.write_text(json.dumps({
-        "port": 6451, "ping_count": 5, "tcp_count": 2, "timeout_ms": 800,
-        "nodes": [{"name": "F2", "host": "51.178.130.10"}, {"name": "X9", "host": "rithmic.example.com", "port": 443}],
-    }), encoding="utf-8-sig")  # 记事本存的 UTF-8 带 BOM
-    cfg = nodetest.load_config(path)
-    assert cfg.nodes == [Node("F2", "51.178.130.10", 6451), Node("X9", "rithmic.example.com", 443)]
-    assert (cfg.ping_count, cfg.tcp_count, cfg.timeout_ms) == (5, 2, 800)
-    assert cfg.source == "nodes.json" and cfg.warning == ""
-
-
-def test_config_list_form_and_bad_entries():
-    cfg = nodetest.parse_config(json.dumps([
-        {"name": "A", "host": "1.2.3.4"}, {"name": "", "host": "1.2.3.5"}, {"name": "B", "host": "bad host"}, "x",
-    ]))
-    assert cfg.nodes == [Node("A", "1.2.3.4")]
-    assert "跳过无效节点" in cfg.warning and "B" in cfg.warning
-
-
-@pytest.mark.parametrize("text, words", [
-    ("{not json", "不是有效的 JSON"), ('{"servers": []}', "没有 nodes 数组"), ('{"nodes": []}', "没有有效节点"),
-])
-def test_config_errors_fall_back(text, words):
-    cfg = nodetest.parse_config(text)
-    assert [n.name for n in cfg.nodes] == ["F2", "E2", "R2", "T2"] and words in cfg.warning
-
-
-def test_config_clamps_values():
-    cfg = nodetest.parse_config(json.dumps({"ping_count": 999, "timeout_ms": 1, "tcp_count": True,
-                                            "nodes": [{"name": "A", "host": "1.2.3.4", "port": 70000}]}))
-    assert (cfg.ping_count, cfg.timeout_ms, cfg.tcp_count) == (50, 100, 3)
-    assert cfg.nodes[0].port == 65535
+    assert not hasattr(nodetest, "parse_config") and not hasattr(nodetest, "config_path")
 
 
 # ---------------------------------------------------------------- 真实套接字 / 上次结果

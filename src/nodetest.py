@@ -38,7 +38,6 @@ PING_TIMEOUT_MS = 1000
 UNUSABLE = 999999.0
 NO_TCP = 10000.0
 PING_BLOCKED_BASE = 5000.0
-MAX_NODES = 32
 
 PROXY_NOTE = "结果可能被代理/TUN 干扰"
 
@@ -71,82 +70,14 @@ class Config:
 # ---------------------------------------------------------------- 配置
 
 
-def config_path() -> Path:
+def app_dir() -> Path:
     base = os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()
-    return Path(base) / "RithmPulse" / "nodes.json"
+    return Path(base) / "RithmPulse"
 
 
-def _int(value, default: int, low: int, high: int) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        return default
-    return min(max(value, low), high)
-
-
-def _valid_host(host: str) -> bool:
-    if not host or len(host) > 253 or any(c.isspace() for c in host):
-        return False
-    try:
-        ipaddress.IPv4Address(host)
-        return True
-    except ValueError:
-        pass
-    labels = host.rstrip(".").split(".")
-    return all(label and len(label) <= 63 and all(c.isalnum() or c == "-" for c in label) for label in labels)
-
-
-def parse_config(text: str, source: str = "nodes.json") -> Config:
-    """解析 nodes.json。可以是对象（带 nodes 和可选参数），也可以直接是节点数组。
-
-    格式错误时整份退回内置默认值，并在 warning 里说明；单个坏节点跳过并说明。
-    """
-    try:
-        data = json.loads(text)
-    except ValueError as exc:
-        return Config(list(DEFAULT_NODES), warning=f"{source} 不是有效的 JSON（{exc.msg}，第 {exc.lineno} 行），已用内置节点")
-    if isinstance(data, list):
-        data = {"nodes": data}
-    if not isinstance(data, dict) or not isinstance(data.get("nodes"), list):
-        return Config(list(DEFAULT_NODES), warning=f"{source} 里没有 nodes 数组，已用内置节点")
-    port = _int(data.get("port"), PORT, 1, 65535)
-    nodes: list[Node] = []
-    bad: list[str] = []
-    for index, item in enumerate(data["nodes"]):
-        if not isinstance(item, dict):
-            bad.append(f"第 {index + 1} 项")
-            continue
-        name = str(item.get("name") or "").strip()[:24]
-        host = str(item.get("host") or "").strip()
-        if not name or not _valid_host(host):
-            bad.append(name or f"第 {index + 1} 项")
-            continue
-        nodes.append(Node(name, host, _int(item.get("port"), port, 1, 65535)))
-    warning = ""
-    if len(nodes) > MAX_NODES:
-        warning = f"节点太多，只测前 {MAX_NODES} 个"
-        nodes = nodes[:MAX_NODES]
-    if bad:
-        warning = (warning + "；" if warning else "") + f"跳过无效节点：{'、'.join(bad)}"
-    if not nodes:
-        return Config(list(DEFAULT_NODES), warning=f"{source} 里没有有效节点，已用内置节点")
-    return Config(
-        nodes,
-        ping_count=_int(data.get("ping_count"), PING_COUNT, 1, 50),
-        tcp_count=_int(data.get("tcp_count"), TCP_COUNT, 1, 20),
-        timeout_ms=_int(data.get("timeout_ms"), TIMEOUT_MS, 100, 10000),
-        source=source,
-        warning=warning,
-    )
-
-
-def load_config(path: Path | None = None) -> Config:
-    path = path or config_path()
-    try:
-        text = path.read_text(encoding="utf-8-sig")
-    except FileNotFoundError:
-        return Config(list(DEFAULT_NODES))
-    except OSError as exc:
-        return Config(list(DEFAULT_NODES), warning=f"读不了 {path.name}（{exc.strerror or exc}），已用内置节点")
-    return parse_config(text, source=path.name)
+def load_config() -> Config:
+    """节点列表内置在程序里（单文件 exe）。不读任何外部节点配置文件，nodes.json 之类即使存在也忽略。"""
+    return Config(list(DEFAULT_NODES))
 
 
 # ---------------------------------------------------------------- 测量
@@ -514,7 +445,7 @@ def run(
 
 
 def last_path() -> Path:
-    return config_path().with_name("nodetest.json")
+    return app_dir() / "nodetest.json"
 
 
 def save_last(report: Report) -> None:

@@ -90,33 +90,12 @@ ICMP 被拦（公司网络、防火墙、某些代理会丢掉 ping）时脚本�
 
 结果保存在 `%LOCALAPPDATA%\RithmPulse\nodetest.json`，主窗口详情的“上次节点测速”显示推荐节点、时间和原因。
 
-**自定义节点**：内置 F2 `51.178.130.10`、E2 `142.132.201.231`、R2 `65.21.32.251`、T2 `135.181.115.236`。要改，就新建 `%LOCALAPPDATA%\RithmPulse\nodes.json`（UTF-8，可带 BOM），每次开始测速时读取：
-
-```json
-{
-  "port": 6450,
-  "ping_count": 10,
-  "tcp_count": 3,
-  "timeout_ms": 1500,
-  "nodes": [
-    {"name": "F2", "host": "51.178.130.10"},
-    {"name": "E2", "host": "142.132.201.231"},
-    {"name": "R2", "host": "65.21.32.251"},
-    {"name": "T2", "host": "135.181.115.236", "port": 6450}
-  ]
-}
-```
-
-- 只有 `nodes` 必填；也可以直接写成节点数组 `[{"name": ..., "host": ...}, ...]`
-- `host` 可以是 IPv4 或域名（域名只解析一次，不计入耗时）；节点里的 `port` 覆盖顶层的 `port`
-- 取值范围：`ping_count` 1–50，`tcp_count` 1–20，`timeout_ms` 100–10000（TCP 超时；ping 每次超时 1 秒），超出范围会被夹到边界；最多 32 个节点
-- 某个节点写错（缺名字、host 不合法）只跳过它；整个文件不是有效 JSON 或没有有效节点时用内置节点。两种情况窗口里都会写明
+**节点列表内置在程序里**：F2 `51.178.130.10`、E2 `142.132.201.231`、R2 `65.21.32.251`、T2 `135.181.115.236`，TCP 端口 6450。仍然是单文件 exe，不读任何外部节点配置文件。
 
 ## 读写的文件
 
 只读：
 
-- `%LOCALAPPDATA%\RithmPulse\nodes.json`：自定义测速节点（可选，自己建）
 - `%APPDATA%\ATAS X\Connectors\Rithmic\rlogs_*.NNN`：连接状态
 - `%APPDATA%\ATAS X\Logs\app_YYYYMMDD.log`：服务器区域和日志延迟
 
@@ -133,16 +112,6 @@ ICMP 被拦（公司网络、防火墙、某些代理会丢掉 ping）时脚本�
 | `%TEMP%\ATASX-liveprobe.log` | 探针日志，1MB 轮转 |
 | `%TEMP%\RithmPulse.log` | 窗口的诊断日志，1MB 轮转 |
 | `%TEMP%\RithmPulse.err` | 窗口启动失败时的错误详情 |
-
-## 与旧版 RithmicWatch 的关系
-
-RithmPulse 由 RithmicWatch 更名而来。下列运行时名字保持不变，用于和已安装的旧版兼容：
-
-- 单实例互斥体 `Local\ATASXRithmicWatch`：新旧版共用，不会同时运行
-- 探针互斥体 `Local\RithmicWatchLiveProbe`：机器上同时只有一个探针读 ATAS
-- `%TEMP%\ATASX-rithmic-live.txt`、`ATASX-rithmic-slot.txt`、`ATASX-liveprobe.log`：探针和窗口之间约定的文件
-
-旧版的 `%LOCALAPPDATA%\RithmicWatch\` 和 `%TEMP%\RithmicWatch.log` 不再使用，可以删除。
 
 ## 常见情况
 
