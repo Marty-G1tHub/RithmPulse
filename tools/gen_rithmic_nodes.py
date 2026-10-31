@@ -133,6 +133,9 @@ def render(gateways: list[dict]) -> str:
 
 
 def main(argv: list[str]) -> int:
+    for stream in (sys.stdout, sys.stderr):  # Windows 控制台可能是 cp1252 / gbk，中文输出不能让脚本失败
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(errors="replace")
     check = "--check" in argv
     args = [a for a in argv if a != "--check"]
     folder = Path(args[0]) if args else DEFAULT_DIR

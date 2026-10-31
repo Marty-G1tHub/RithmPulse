@@ -2,6 +2,7 @@
 
 全部用假的 DNS / TCP / ICMP，不碰网络。
 """
+import os
 import subprocess
 import sys
 import threading
@@ -25,7 +26,8 @@ import gen_rithmic_nodes  # noqa: E402
 
 def test_generated_module_is_up_to_date():
     out = subprocess.run([sys.executable, str(ROOT / "tools" / "gen_rithmic_nodes.py"), "--check"],
-                         capture_output=True, text=True, encoding="utf-8")
+                         capture_output=True, text=True, encoding="utf-8", errors="replace",
+                         env={**os.environ, "PYTHONIOENCODING": "cp1252"})
     assert out.returncode == 0, out.stdout + out.stderr
 
 
