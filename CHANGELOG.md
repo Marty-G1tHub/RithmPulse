@@ -1,5 +1,19 @@
 # Changelog — RithmPulse（原 RithmicWatch）
 
+## 1.0.5.0 — 2026-10-31
+
+节点测速加入 Rithmic 网关：一键测 Rithmic Paper Trading 全部 15 个网关的所有服务器地址。
+
+- 测速窗口顶部可选“ATAS 节点 / Rithmic 网关 / 全部”（默认全部：先测 ATAS 节点，再测 Rithmic 网关，串行）
+- 网关地址来自 15 个 connection_params 文件的全部 `MML_*_ADDR`（网关服务器、域名、许可、日志服务器），去重后 77 个 host:port、44 个域名；保留网关和角色信息
+- 地址表由 `tools/gen_rithmic_nodes.py` 生成 `src/rithmic_nodes.py` 编进程序，仍是单文件 exe，不需要 PyInstaller 附加数据；生成脚本不读用户名等内容，只接受 rithmic / theomne 域名或 IPv4；README 写了如何重新生成
+- 每个域名解析一次 DNS（显示 IP，失败标“DNS 解析失败”），每个 host:port 连 TCP 3 次；ICMP 可选（“Rithmic 也 ping”），只显示不评分
+- 有界并发（最多 12 个同时测），关窗随时取消
+- 按网关分组显示：评分（网关服务器 TCP 平均 + 失败% × 20）、网关服务器 TCP、可达 n/m、最快 / 中位 TCP；“显示每个地址”展开每个地址。推荐评分最低的网关，网关服务器连不上的不推荐
+- 解析到 198.18.0.0/15（fake-ip）的 Rithmic 域名单独提示，建议关 TUN 或把 Rithmic 域名设为直连；TCP 握手 < 2 ms 也提示
+- 详情“上次节点测速”同时显示 ATAS 节点和 Rithmic 网关的推荐；只测其中一种时另一种保留上次结果
+- 只读建议：不修改 ATAS 的任何设置
+
 ## 1.0.4.0 — 2026-10-31
 
 新增节点测速：把原来的 .bat 节点测试做进窗口里。

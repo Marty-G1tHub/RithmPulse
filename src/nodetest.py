@@ -1,4 +1,4 @@
-"""节点测速（1.0.4）：对 ATAS 的 Rithmic 节点测 ICMP ping 和 TCP 6450 连接时间，给出推荐。
+"""节点测速（1.0.4 起）：对 ATAS 的 Rithmic 节点测 ICMP ping 和 TCP 6450 连接时间，给出推荐。
 
 算法与 Marty 的 bat 脚本一致：每个节点 ping 10 次（平均 / 最小 / 最大 / 丢包），
 TCP 连 3 次 6450 端口（超时 1500 ms），评分 = 平均 ping + 丢包% × 20 + TCP 平均 × 0.1，
@@ -448,12 +448,28 @@ def last_path() -> Path:
     return app_dir() / "nodetest.json"
 
 
-def save_last(report: Report) -> None:
+def merge_last(data: dict | None, report: Report | None = None, rithmic=None) -> dict:
+    """把这次的结果并进上次的记录。只测了其中一种（ATAS 节点 / Rithmic 网关）时，另一种保留上次的。"""
+    data = dict(data or {})
+    if report is not None:
+        rest = data.get("rithmic")
+        data = report.summary()
+        if rest:
+            data["rithmic"] = rest
+    if rithmic is not None:
+        data["rithmic"] = rithmic.summary()
+    return data
+
+
+def save_last(report: Report | None = None, rithmic=None) -> None:
+    data = merge_last(load_last(), report, rithmic)
+    if not data:
+        return
     path = last_path()
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
         tmp = path.with_suffix(".tmp")
-        tmp.write_text(json.dumps(report.summary(), ensure_ascii=False), encoding="utf-8")
+        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
         os.replace(tmp, path)
     except OSError:
         pass
@@ -464,22 +480,40 @@ def load_last() -> dict | None:
         data = json.loads(last_path().read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
-    return data if isinstance(data, dict) and isinstance(data.get("when"), str) else None
+    if not isinstance(data, dict):
+        return None
+    ok = isinstance(data.get("when"), str) or isinstance(data.get("rithmic"), dict)
+    return data if ok else None
 
 
 def last_text(data: dict | None) -> str:
-    """详情页“上次节点测速”一栏。"""
+    """详情页“上次节点测速”一栏：ATAS 节点和 Rithmic 网关各一段。"""
     if not data:
         return "还没测过（按“节点测速”或 Ctrl+T）"
-    when = data.get("when", "")[5:16]
-    if data.get("best"):
-        head = f"推荐 {data['best']}（{data.get('best_host', '')}）· {when}"
-    else:
-        head = f"没有可用节点 · {when}"
-    lines = [head, str(data.get("reason") or "")]
-    if data.get("proxy"):
-        lines.append(PROXY_NOTE)
-    if data.get("cancelled"):
-        lines.append("（测速中途取消）")
+    lines: list[str] = []
+    if "best" in data:
+        when = data.get("when", "")[5:16]
+        if data.get("best"):
+            lines.append(f"推荐 {data['best']}（{data.get('best_host', '')}）· {when}")
+        else:
+            lines.append(f"没有可用节点 · {when}")
+        lines.append(str(data.get("reason") or ""))
+        if data.get("proxy"):
+            lines.append(PROXY_NOTE)
+        if data.get("cancelled"):
+            lines.append("（测速中途取消）")
+    rith = data.get("rithmic")
+    if isinstance(rith, dict):
+        when = str(rith.get("when", ""))[5:16]
+        if rith.get("best"):
+            lines.append(f"Rithmic 推荐网关 {rith['best']}（{rith.get('best_host', '')}）· {when}")
+        else:
+            lines.append(f"Rithmic：没有可用网关 · {when}")
+        lines.append(str(rith.get("reason") or ""))
+        if rith.get("proxy"):
+            lines.append(f"Rithmic {PROXY_NOTE}")
+        if rith.get("cancelled"):
+            lines.append("（Rithmic 测速中途取消）")
+    if not lines:
+        return "还没测过（按“节点测速”或 Ctrl+T）"
     return "\n".join(x for x in lines if x)
-

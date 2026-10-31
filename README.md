@@ -35,8 +35,8 @@
 | 右侧详情 | 选中连接的状态、失败原因、对端地址、配置域名；延迟的峰值、采样时间、近 5 分钟分布、本机时钟偏移 |
 | 底栏 | 回退到日志时最前面写“读不到实时延迟：<原因>”，然后是后台错误计数、当前 rlog 文件、版本、延迟来源 |
 | 详情“实时读不到的原因” | 底栏原因的完整说明和处理办法 |
-| 顶栏右侧“节点测速”按钮 | 手动测一次 Rithmic 节点，见下方“节点测速” |
-| 详情“上次节点测速” | 上次推荐的节点、时间和原因 |
+| 顶栏右侧“节点测速”按钮 | 手动测一次 ATAS 节点和 / 或 Rithmic 网关，见下方“节点测速” |
+| 详情“上次节点测速” | 上次推荐的节点和 Rithmic 网关、时间和原因 |
 
 左侧四个连接是固定版面，不滚动；右侧详情内容多时用滚轮滚动，每秒刷新不会把位置弹回顶部。
 
@@ -53,9 +53,17 @@
 
 ## 节点测速
 
-点顶栏右侧的“节点测速”（或按 `Ctrl+T`）打开测速窗口，逐个测 Rithmic 节点，推荐评分最低的一个。只在按下时测一次，不会在后台持续测；测速在后台线程里跑，主窗口照常刷新；关掉测速窗口或主窗口会立即取消。测速窗口里 `F5` 重测，`Esc` 关闭。
+点顶栏右侧的“节点测速”（或按 `Ctrl+T`）打开测速窗口。窗口顶部选测什么：
 
-**只读建议**：不会修改 ATAS 的任何设置。要换节点，请在 ATAS 里自己选。
+- **ATAS 节点**：逐个测 ATAS 的 Rithmic 节点（F2 / E2 / R2 / T2），推荐评分最低的一个
+- **Rithmic 网关**：测 Rithmic Paper Trading 全部 15 个网关的所有服务器地址，推荐最快的网关（见下方“Rithmic 网关”）
+- **全部**（默认）：先测 ATAS 节点，再测 Rithmic 网关。两段串行，不会互相干扰
+
+只在按下时测一次，不会在后台持续测；测速在后台线程里跑，主窗口照常刷新；关掉测速窗口或主窗口会立即取消。测速窗口里 `F5` 重测，`Esc` 关闭。
+
+**只读建议**：不会修改 ATAS 的任何设置。要换节点或网关，请在 ATAS 里自己选。
+
+### ATAS 节点
 
 每个节点：
 
@@ -88,9 +96,43 @@ ICMP 被拦（公司网络、防火墙、某些代理会丢掉 ping）时脚本�
 - 连公网服务器的 TCP 握手不到 2 ms
 - ping 至少 10 ms，而 TCP 平均还不到最小 ping 的一半
 
-结果保存在 `%LOCALAPPDATA%\RithmPulse\nodetest.json`，主窗口详情的“上次节点测速”显示推荐节点、时间和原因。
+**节点列表内置在程序里**：F2 `51.178.130.10`、E2 `142.132.201.231`、R2 `65.21.32.251`、T2 `135.181.115.236`，TCP 端口 6450。
 
-**节点列表内置在程序里**：F2 `51.178.130.10`、E2 `142.132.201.231`、R2 `65.21.32.251`、T2 `135.181.115.236`，TCP 端口 6450。仍然是单文件 exe，不读任何外部节点配置文件。
+### Rithmic 网关
+
+地址来自 Rithmic Paper Trading 的 15 个网关的 connection_params 文件（Cape Town、Chicago Area Summary、Colo 75、Colo 75 Summary、Europe、Frankfurt、Hong Kong、Mumbai、NYC Area、Sao Paolo、Satellite Link、Seoul、Singapore、Sydney、Tokyo），每个网关的全部 `MML_*_ADDR`：网关服务器（`MML_LOC_BROK_ADDR`）、域名服务器、许可服务器、日志服务器。去重后约 77 个 host:port、44 个域名。
+
+1. **DNS**：每个域名只解析一次，显示解析到的 IP；解析失败的标“DNS 解析失败”，不再连
+2. **TCP**：每个 host:port 只测一次（多个网关共用的地址结果共用），连 3 次，每次超时 1500 ms
+3. **ICMP**（可选，勾“Rithmic 也 ping”）：每个解析出的 IP ping 4 次，只显示，不参与评分。fake-ip 地址不 ping
+4. **并发有上限**：最多 12 个地址同时测，不会一下子打出几百个连接；关窗随时取消
+
+结果按网关分组，一个网关一行：评分、网关服务器和它的 TCP 时间、全部地址可达数 n/m、所有地址里最快和中位的 TCP 时间。勾“显示每个地址”可以展开看每个地址的角色、IP、TCP / ping 和问题。
+
+```
+网关评分 = 网关服务器的 TCP 平均 + TCP 失败率(%) × 20     越低越好
+网关服务器 3 次都连不上（或 DNS 失败）：不推荐
+```
+
+只用网关服务器评分，是因为域名 / 许可 / 日志服务器是各网关共用的同一批芝加哥服务器，拿它们算平均或中位数会把所有网关拉成差不多；它们的可达数和中位数只作参考。
+
+代理 / TUN 同样会提示：Rithmic 域名解析到 `198.18.0.0/15`（Clash / sing-box 的 fake-ip）时，单独说明有几个域名是 fake-ip，建议关掉 TUN / fake-ip，或把 `*.rithmic.com`、`*.rithmic.net`、`*.theomne.com`、`*.theomne.net` 设为直连后再测；连公网 IP 的 TCP 握手不到 2 ms 也会标出。
+
+只含公开的服务器地址和端口：生成脚本不读用户名（参数文件里只有 `USER=my_user_name` 占位）、证书路径等内容，域名只接受上面四个后缀或 IPv4。
+
+**更新网关地址**：Rithmic 发新的参数文件时，把 `* connection_params.txt` 放进 `tools/rithmic_params/`（替换旧的），然后运行
+
+```bat
+python tools\gen_rithmic_nodes.py
+```
+
+重新生成 `src/rithmic_nodes.py`（这个文件不要手改），再构建即可。`python tools\gen_rithmic_nodes.py --check` 只检查它是否最新，测试里也会检查。
+
+### 内置、上次结果
+
+ATAS 节点和 Rithmic 网关列表都编进程序里，仍然是单文件 exe，不需要 PyInstaller 附加数据，也不读任何外部节点配置文件（`nodes.json` 之类即使存在也忽略）。
+
+结果保存在 `%LOCALAPPDATA%\RithmPulse\nodetest.json`，主窗口详情的“上次节点测速”显示推荐的 ATAS 节点和 Rithmic 网关、时间和原因；只测了其中一种时，另一种保留上次的结果。
 
 ## 读写的文件
 
@@ -173,10 +215,11 @@ python -m pytest -q tests
 
 | 路径 | 说明 |
 |------|------|
-| `src/` | 窗口（`watch`）、采集（`collector`、`logtail`）、解析（`parse`）、探针管理（`live_attach`）、Win32（`winproc`、`winicon`）、诊断（`diag`）、读不到实时延迟的原因（`reasons`）、版本与发行包（`version`）、时钟（`sntp`）、界面状态与滚轮（`uistate`）、节点测速（`nodetest` 测量与评分、`nodewin` 测速窗口） |
+| `src/` | 窗口（`watch`）、采集（`collector`、`logtail`）、解析（`parse`）、探针管理（`live_attach`）、Win32（`winproc`、`winicon`）、诊断（`diag`）、读不到实时延迟的原因（`reasons`）、版本与发行包（`version`）、时钟（`sntp`）、界面状态与滚轮（`uistate`）、节点测速（`nodetest` 测量与评分、`rithmictest` Rithmic 网关测速、`rithmic_nodes` 内置网关地址（生成）、`nodewin` 测速窗口） |
 | `probe/LiveProbe/` | .NET 8 只读探针（ClrMD） |
 | `tests/` | pytest |
 | `tools/gen_version_info.py` | 由 `VERSION.txt` 生成 exe 版本资源 |
+| `tools/gen_rithmic_nodes.py`、`tools/rithmic_params/` | 由 Rithmic 参数文件生成 `src/rithmic_nodes.py` |
 | `.github/workflows/release.yml` | 发布流程 |
 
 ## 约束

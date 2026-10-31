@@ -1,4 +1,6 @@
 """1.0.1 界面小问题：滚轮分派、详情页滚动位置保留、左侧列表固定、窗口位置恢复。"""
+import gc
+
 import pytest
 
 import uistate
@@ -87,7 +89,13 @@ def app():
     root.update()
     yield application
     application.cancel()
+    win = application.nodewin
+    if win is not None and win.thread is not None:
+        win.thread.join(timeout=5)
     root.destroy()
+    del application, root, win
+    # 每个测试都新建一个 Tk；在主线程里回收掉，免得循环垃圾回收碰巧在测速的工作线程里析构 Tcl 解释器
+    gc.collect()
 
 
 def _long_snapshot(median=100):
@@ -258,33 +266,62 @@ def _wait(app, cond, limit=5.0):
     return cond()
 
 
-def _node_tools(slow=None, saved=None):
+def _fake_gateways():
+    import rithmictest
+    from rithmictest import Endpoint, Gateway
+
+    shared = Endpoint("ritpz01004.01.rithmic.com", 65000, ("domain",))
+    return [
+        Gateway("Alpha", "d", "md", (Endpoint("ritpz90001.rithmic.com", 63100, ("broker",)), shared)),
+        Gateway("Beta", "d", "md", (Endpoint("ritpz90002.rithmic.com", 63100, ("broker",)), shared,
+                                    Endpoint("ritpz90009.rithmic.com", 56000, ("license",)))),
+    ], rithmictest
+
+
+def _node_tools(slow=None, saved=None, mode="atas", gateways=None, dns=None):
     import nodetest
 
     table = {"51.178.130.10": (20.0, 21.0), "142.132.201.231": (30.0, 31.0), "65.21.32.251": (10.0, 0.5),
-             "135.181.115.236": (None, None)}
+             "135.181.115.236": (None, None), "203.0.113.1": (None, 40.0), "203.0.113.2": (None, 25.0),
+             "203.0.113.3": (None, 100.0)}
+    dns = dns if dns is not None else {"ritpz90001.rithmic.com": "203.0.113.1", "ritpz90002.rithmic.com": "203.0.113.2",
+                                       "ritpz01004.01.rithmic.com": "203.0.113.3"}
 
     class Pinger:
         def ping(self, ip, timeout_ms):
             if slow is not None:
                 slow.wait(0.05)
-            return table[ip][0]
+            return table.get(ip, (None, None))[0]
 
         def close(self):
             pass
 
     def connect(ip, port, timeout_ms):
-        value = table[ip][1]
+        value = table.get(ip, (None, None))[1]
         return (value, "") if value is not None else (None, "超时")
+
+    def resolver(host):
+        if host[0].isdigit():
+            return host
+        if host not in dns:
+            raise OSError(11001, "主机不存在")
+        return dns[host]
 
     return {
         "load_config": lambda: nodetest.Config(list(nodetest.DEFAULT_NODES)),
         "make_pinger": Pinger,
         "connect": connect,
-        "resolver": lambda h: h,
+        "resolver": resolver,
         "gap": 0,
-        "save": (saved.append if saved is not None else nodetest.save_last),
+        "save": ((lambda a, r: saved.append((a, r))) if saved is not None else nodetest.save_last),
+        "mode": mode,
+        "gateways": gateways if gateways is not None else _fake_gateways()[0],
+        "workers": 4,
     }
+
+
+def _done(win):
+    return win.thread is not None and not win.thread.is_alive() and win.status.cget("text").startswith(("完成", "已取消"))
 
 
 def test_nodetest_window_runs_in_background_and_recommends(app):
@@ -295,7 +332,8 @@ def test_nodetest_window_runs_in_background_and_recommends(app):
     app.open_nodetest()
     win = app.nodewin
     assert win is not None and win.thread is not None
-    assert _wait(app, lambda: win.report is not None)
+    assert _wait(app, lambda: _done(win))
+    assert not win.rframe.winfo_ismapped()  # 只测 ATAS 节点时不显示 Rithmic 区
     rows = win.table_text()
     assert rows[0][:2] == ["节点", "IP"] and rows[0][6] == "TCP 6450"
     # R2 的 TCP 0.5 ms 虽然评分最低，也照算；但会标出可能被代理干扰
@@ -323,7 +361,7 @@ def test_nodetest_window_is_cancelled_on_close(app):
 
     slow = threading.Event()
     saved = []
-    app.nodetest_tools = _node_tools(slow=slow, saved=saved)
+    app.nodetest_tools = _node_tools(slow=slow, saved=saved, mode="all")
     # Windows 上没有焦点时 event_generate 合成的按键不会送达，这里只检查绑定，再直接调用
     assert app.root.bind("<Control-t>") and app.root.bind("<Control-T>")
     app.open_nodetest()
@@ -338,3 +376,64 @@ def test_nodetest_window_is_cancelled_on_close(app):
     win.thread.join(timeout=3)
     assert not win.thread.is_alive()
     assert saved == []
+
+
+def test_nodetest_all_mode_runs_atas_then_rithmic_gateways(app):
+    """1.0.5：“全部”先测 ATAS 节点，再并发测 Rithmic 网关；按网关分组，推荐网关服务器最快的网关。"""
+    import nodetest
+
+    saved = []
+    app.nodetest_tools = _node_tools(saved=saved, mode="all")
+    app.open_nodetest()
+    win = app.nodewin
+    assert win.table.winfo_ismapped() or True
+    assert _wait(app, lambda: _done(win))
+    assert win.report is not None and win.rreport is not None
+    assert win.table.winfo_ismapped() and win.rframe.winfo_ismapped()
+    text = win.rithmic_text()
+    lines = [x for x in text.splitlines() if x.strip()]
+    assert lines[0].startswith("★ Beta") and "评分 25" in lines[0] and "可达 2/3" in lines[0]
+    assert lines[1].startswith("  Alpha") and "评分 40" in lines[1]
+    assert "ritpz90009" not in text  # 默认只显示网关一行
+    win.show_all.set(True)
+    win._paint_rithmic()
+    text = win.rithmic_text()
+    assert "许可服务器 ritpz90009.rithmic.com:56000  DNS 解析失败" in text
+    assert "域名服务器 ritpz01004.01.rithmic.com:65000 → 203.0.113.3  TCP 100 ms" in text
+    best = win.best.cget("text")
+    assert "推荐节点：R2（65.21.32.251）" in best and "推荐 Rithmic 网关：Beta（ritpz90002.rithmic.com:63100）" in best
+    assert "DNS 解析失败：ritpz90009.rithmic.com" in win.notes.cget("text")
+    assert len(saved) == 1 and saved[0][0] is win.report and saved[0][1] is win.rreport
+    body = app.page_body.get("1.0", "end")
+    assert "推荐 R2（65.21.32.251）" in body and "Rithmic 推荐网关 Beta" in body
+    assert str(win.mode_buttons[0].cget("state")) == "normal"
+    # 只测 Rithmic：表格收起，ATAS 的上次结果保留
+    win.mode.set("rithmic")
+    win._mode_changed()
+    win.start()
+    assert _wait(app, lambda: _done(win))
+    assert not win.table.winfo_ismapped() and win.rframe.winfo_ismapped()
+    assert win.report is None and win.rreport is not None
+    assert saved[1][0] is None
+    data = nodetest.merge_last(nodetest.merge_last(None, *saved[0]), *saved[1])
+    assert data["best"] == "R2" and data["rithmic"]["best"] == "Beta"
+    win.close()
+
+
+def test_nodetest_rithmic_fake_ip_is_flagged(app):
+    """解析到 198.18.0.0/15（fake-ip）的 Rithmic 域名要标出来，提示关 TUN 或设直连。"""
+    dns = {"ritpz90001.rithmic.com": "198.18.0.7", "ritpz90002.rithmic.com": "203.0.113.2",
+           "ritpz01004.01.rithmic.com": "203.0.113.3", "ritpz90009.rithmic.com": "203.0.113.3"}
+    app.nodetest_tools = _node_tools(mode="rithmic", dns=dns)
+    app.open_nodetest()
+    win = app.nodewin
+    assert _wait(app, lambda: _done(win))
+    lines = [x for x in win.rithmic_text().splitlines() if x.strip()]
+    alpha = next(x for x in lines if "Alpha" in x)
+    assert "⚠ 可能被代理" in alpha
+    win.show_all.set(True)
+    win._paint_rithmic()
+    assert "ritpz90001.rithmic.com:63100 → 198.18.0.7" in win.rithmic_text()
+    notes = win.notes.cget("text")
+    assert "结果可能被代理/TUN 干扰" in notes and "198.18.0.0/15" in notes and "*.rithmic.com" in notes
+    win.close()

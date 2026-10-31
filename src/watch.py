@@ -365,8 +365,8 @@ class WatchApp:
         self.nodewin = nodewin.NodeTestWindow(self.root, self.nodetest_tools, on_done=self._nodetest_done, dpi=self.dpi)
         return "break"
 
-    def _nodetest_done(self, report) -> None:
-        self.last_test = report.summary()
+    def _nodetest_done(self, report, rithmic=None) -> None:
+        self.last_test = nodetest.merge_last(self.last_test, report, rithmic)
         self._paint_page()
 
     def cancel(self) -> None:
