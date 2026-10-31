@@ -86,6 +86,9 @@ def test_session_start_plain_and_offset():  # G14
     assert parse.session_start(name, created) == datetime(2026, 1, 5, 17, 0, 0)
     near = datetime(2026, 1, 5, 9, 0, 40).timestamp()
     assert parse.session_start(name, near) == datetime(2026, 1, 5, 9, 0, 0)
+    # 跨很多天的创建时间不是时区偏移（Windows CI 上测试文件“今天刚写”）
+    far = datetime(2026, 10, 31, 14, 0, 0).timestamp()
+    assert parse.session_start(name, far) == datetime(2026, 1, 5, 9, 0, 0)
     assert parse.session_start("other.000") is None
 
 

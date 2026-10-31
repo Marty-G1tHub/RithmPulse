@@ -271,7 +271,9 @@ def session_start(name: str, created: float | None = None) -> datetime | None:
     if created is not None:
         local = datetime.fromtimestamp(created)
         delta = (local - start).total_seconds()
-        if abs(delta) > 1800:
+        # 只接受像时区那样的偏移（±14 小时内的整刻钟）。跨天的差是“文件刚写、名字是旧会话”，
+        # 不能当成时区，否则 Windows 上 st_ctime=创建时间时会把 1 月的会话改成今天。
+        if 1800 < abs(delta) <= 14 * 3600:
             quarters = round(delta / 900)
             if abs(delta - quarters * 900) <= 120:
                 start += timedelta(seconds=quarters * 900)
