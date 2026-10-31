@@ -13,6 +13,8 @@ from pathlib import Path
 import tkinter as tk
 
 import diag
+import nodetest
+import nodewin
 import parse
 import reasons
 import uistate
@@ -97,6 +99,10 @@ class WatchApp:
         self.snap = blank_snapshot()
         self.clock_offset_ms: int | None = None
         self.probe_note = ""
+        # 1.0.4：节点测速窗口（按需打开）和上次测速结果
+        self.nodewin = None
+        self.nodetest_tools: dict | None = None  # 测试时注入假的 ping / TCP
+        self.last_test = nodetest.load_last()
         self._page_drawn = None
         selected = state.get("selected")
         self.selected = selected if isinstance(selected, int) and 0 <= selected < len(parse.PLANTS) else 0
@@ -157,6 +163,11 @@ class WatchApp:
         tk.Label(top, text="Rithmic", bg=BG, fg=INK, font=font_display(20)).pack(side="left")
         self.sub = tk.Label(top, text="", bg=BG, fg=MUTED, font=font_cjk(10))
         self.sub.pack(side="right", pady=(8, 0))
+        # 1.0.4：节点测速按钮（Ctrl+T），按需测，不常驻
+        self.test_btn = tk.Label(top, text="节点测速", bg=SELECT, fg=INK, font=font_cjk(9), padx=10, pady=3,
+                                 cursor="hand2")
+        self.test_btn.pack(side="right", padx=(0, 16), pady=(8, 0))
+        self.test_btn.bind("<Button-1>", lambda e: self.open_nodetest())
         Hairline(self.root).pack(fill="x")
 
         tool = tk.Frame(self.root, bg=BG)
@@ -271,6 +282,8 @@ class WatchApp:
             root.bind(str(index + 1), lambda e, i=index: self._select(i))
         # 只读文本以前点了拿不到焦点，选中文字后 Ctrl+C 没反应。
         text.bind("<Button-1>", lambda e: text.focus_set(), add="+")
+        root.bind("<Control-t>", self.open_nodetest)
+        root.bind("<Control-T>", self.open_nodetest)
         text.bind("<Control-a>", self._select_all)
         text.bind("<Control-A>", self._select_all)
 
@@ -343,7 +356,22 @@ class WatchApp:
         if self.root.winfo_exists():
             self._pump_id = self.root.after(300, self._pump)
 
+    def open_nodetest(self, _event=None) -> str:
+        """打开节点测速窗口；已经开着就提到前面，不重复测。"""
+
+        if self.nodewin is not None and not self.nodewin.closed:
+            self.nodewin.lift()
+            return "break"
+        self.nodewin = nodewin.NodeTestWindow(self.root, self.nodetest_tools, on_done=self._nodetest_done, dpi=self.dpi)
+        return "break"
+
+    def _nodetest_done(self, report) -> None:
+        self.last_test = report.summary()
+        self._paint_page()
+
     def cancel(self) -> None:
+        if self.nodewin is not None:
+            self.nodewin.close()  # 关主窗口时取消正在进行的测速
         if self._pump_id is not None:
             try:
                 self.root.after_cancel(self._pump_id)
@@ -497,6 +525,7 @@ class WatchApp:
             ("连接点", item["agent"] or "—"),
             ("配置域名", "\n".join(addr_bits) if addr_bits else "—"),
             ("已订阅", subscribed),
+            ("上次节点测速", nodetest.last_text(self.last_test)),
         ]
         token = (self.selected, tuple(lines))
         if token == self._page_drawn:  # 内容没变就不重建，免得打断选中文字（P9）

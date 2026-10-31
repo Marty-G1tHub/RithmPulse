@@ -245,3 +245,95 @@ def test_footer_states_reason_first(app):
     app.snap = snap
     app._paint()
     assert not app.foot.cget("text").startswith("读不到")
+
+
+def _wait(app, cond, limit=5.0):
+    import time as _t
+
+    end = _t.monotonic() + limit
+    while not cond() and _t.monotonic() < end:
+        app.root.update()
+        _t.sleep(0.02)
+    app.root.update()
+    return cond()
+
+
+def _node_tools(slow=None, saved=None):
+    import nodetest
+
+    table = {"51.178.130.10": (20.0, 21.0), "142.132.201.231": (30.0, 31.0), "65.21.32.251": (10.0, 0.5),
+             "135.181.115.236": (None, None)}
+
+    class Pinger:
+        def ping(self, ip, timeout_ms):
+            if slow is not None:
+                slow.wait(0.05)
+            return table[ip][0]
+
+        def close(self):
+            pass
+
+    def connect(ip, port, timeout_ms):
+        value = table[ip][1]
+        return (value, "") if value is not None else (None, "超时")
+
+    return {
+        "load_config": lambda: nodetest.Config(list(nodetest.DEFAULT_NODES)),
+        "make_pinger": Pinger,
+        "connect": connect,
+        "resolver": lambda h: h,
+        "gap": 0,
+        "save": (saved.append if saved is not None else nodetest.save_last),
+    }
+
+
+def test_nodetest_window_runs_in_background_and_recommends(app):
+    """1.0.4：节点测速在后台线程里跑，完成后按评分排序、高亮推荐节点、提示代理干扰，详情页记下结果。"""
+    from theme import ACCENT_SOFT
+
+    app.nodetest_tools = _node_tools()
+    app.open_nodetest()
+    win = app.nodewin
+    assert win is not None and win.thread is not None
+    assert _wait(app, lambda: win.report is not None)
+    rows = win.table_text()
+    assert rows[0][:2] == ["节点", "IP"] and rows[0][6] == "TCP 6450"
+    # R2 的 TCP 0.5 ms 虽然评分最低，也照算；但会标出可能被代理干扰
+    assert [r[0] for r in rows[1:]] == ["R2", "F2", "E2", "T2"]
+    assert rows[1][8].startswith("推荐") and "可能被代理" in rows[1][8]
+    assert rows[2][2:8] == ["20", "20", "20", "0%", "21 ms", "22.1"]
+    assert rows[4][7] == "不可用"
+    best_cells = [c for c in win.table.winfo_children() if int(c.grid_info()["row"]) == 1]
+    assert all(c.cget("bg") == ACCENT_SOFT for c in best_cells)
+    assert win.best.cget("text") == "推荐节点：R2（65.21.32.251）"
+    assert win.reason.cget("text").startswith("原因：平均 ping 10 ms")
+    assert "结果可能被代理/TUN 干扰" in win.notes.cget("text")
+    assert str(win.rerun.cget("state")) == "normal"
+    body = app.page_body.get("1.0", "end")
+    assert "上次节点测速" in body and "推荐 R2（65.21.32.251）" in body
+    import nodetest
+
+    assert nodetest.load_last()["best"] == "R2"
+    win.close()
+    assert app.nodewin.closed
+
+
+def test_nodetest_window_is_cancelled_on_close(app):
+    import threading
+
+    slow = threading.Event()
+    saved = []
+    app.nodetest_tools = _node_tools(slow=slow, saved=saved)
+    app.root.event_generate("<Control-t>")
+    app.root.update()
+    win = app.nodewin
+    assert win is not None
+    assert _wait(app, lambda: any(s.startswith("ping") for s in win.stages))
+    assert str(win.rerun.cget("state")) == "disabled"
+    app.open_nodetest()  # 再按一次只是提到前面，不会再开一个
+    assert app.nodewin is win
+    app.cancel()  # 关主窗口
+    assert win.closed and win.cancel_event.is_set()
+    win.thread.join(timeout=3)
+    assert not win.thread.is_alive()
+    assert saved == []
