@@ -523,3 +523,59 @@ def test_live_last_peak_shown(app):
     body = app.page_body.get("1.0", "end")
     assert "最后一笔" in body and "95 ms" in body
     assert "峰值" in body and "210 ms" in body
+
+
+def test_dual_sources_shown(app):
+    """1.0.9：两个行情源并排显示，详情页逐源列出完整名字。"""
+    import watch
+
+    snap = watch.blank_snapshot()
+    snap.update(
+        median=108, latency_source="live", latency_feed="TheTradingPit dxFeed", latency_feed_kind="dxFeed",
+        latency_feed_from="live", latency_at="11:16:47",
+        sources=[
+            {"feed": "TheTradingPit dxFeed", "kind": "dxFeed", "market": 108, "last": None, "peak": None},
+            {"feed": "Rithmic[Apex]", "kind": "Rithmic", "market": 571, "last": None, "peak": None},
+        ],
+    )
+    app.snap = snap
+    app._paint()
+    assert app.lat_caption.cget("text") == "行情延迟"
+    assert app.lat_value.cget("text") == "dxFeed 108 ms · Rithmic 571 ms"
+    body = app.page_body.get("1.0", "end")
+    assert "各行情源" in body and "TheTradingPit dxFeed" in body and "Rithmic[Apex]" in body
+
+
+def test_unnamed_source_shows_unknown(app):
+    """认不出名字的源显示“未知”，不显示 AX。"""
+    import watch
+
+    snap = watch.blank_snapshot()
+    snap.update(
+        median=108, latency_source="live", latency_feed="dxFeed prop Data", latency_feed_kind="dxFeed",
+        latency_feed_from="live", latency_at="11:16:47",
+        sources=[
+            {"feed": "dxFeed prop Data", "kind": "dxFeed", "market": 108, "last": None, "peak": None},
+            {"feed": "", "kind": "", "market": 571, "last": None, "peak": None},
+        ],
+    )
+    app.snap = snap
+    app._paint()
+    assert app.lat_value.cget("text") == "dxFeed 108 ms · 未知 571 ms"
+    assert "AX" not in app.lat_value.cget("text")
+
+
+def test_single_source_caption_unchanged(app):
+    """只有一个源时仍是“dxFeed 延迟”加数值。"""
+    import watch
+
+    snap = watch.blank_snapshot()
+    snap.update(
+        median=109, latency_source="live", latency_feed="dxFeed prop Data", latency_feed_kind="dxFeed",
+        latency_at="11:16:47",
+        sources=[{"feed": "dxFeed prop Data", "kind": "dxFeed", "market": 109, "last": None, "peak": None}],
+    )
+    app.snap = snap
+    app._paint()
+    assert app.lat_caption.cget("text") == "dxFeed 延迟"
+    assert app.lat_value.cget("text") == "109 ms"

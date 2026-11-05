@@ -67,6 +67,8 @@ def blank_snapshot() -> dict:
         "latency_feed": "",
         "latency_feed_kind": "",
         "last": None,
+        "sources": [],
+        "latency_feed_from": "",
         "stats": None,
         "probe_state": "",
         "probe_note": "",
@@ -85,7 +87,45 @@ def feed_text(snap: dict) -> str:
         return "未知（还没有带名字的延迟记录）"
     kind = snap.get("latency_feed_kind") or ""
     label = kind if kind and kind.lower() != name.lower() else name
-    return f"{label}（{name}）" if label != name else name
+    text = f"{label}（{name}）" if label != name else name
+    # 1.0.9：实时探针没认出名字、借用 app 日志名时标明
+    if snap.get("latency_source") == "live" and snap.get("latency_feed_from") == "log":
+        text += " · 名字来自 app 日志"
+    return text
+
+
+def source_label(src: dict) -> str:
+    """单个行情源的短标签：dxFeed / Rithmic / 未知（认不出的名字一律“未知”，不显示 AX 这类码）。"""
+    kind = src.get("kind") or ""
+    return kind if kind in ("dxFeed", "Rithmic") else "未知"
+
+
+def sources_text(snap: dict) -> str:
+    """1.0.9：多个行情源并排，例如“dxFeed 108 ms · Rithmic 571 ms”。不足两个返回空串。"""
+    sources = [s for s in snap.get("sources") or [] if isinstance(s.get("market"), int)]
+    if snap.get("latency_source") != "live" or len(sources) < 2:
+        return ""
+    return " · ".join(f"{source_label(s)} {s['market']} ms" for s in sources)
+
+
+def sources_detail(snap: dict) -> str:
+    """详情页“各行情源”：每源一行，带完整连接器名和能读到的最后一笔 / 峰值。"""
+    sources = snap.get("sources") or []
+    if snap.get("latency_source") != "live" or not sources:
+        return "—"
+    rows = []
+    for s in sources:
+        bits = [f"{source_label(s)}  {s.get('market')} ms"]
+        if isinstance(s.get("last"), int) and s["last"] > 0:
+            bits.append(f"最后一笔 {s['last']} ms")
+        if isinstance(s.get("peak"), int) and s["peak"] > 0:
+            bits.append(f"峰值 {s['peak']} ms")
+        name = s.get("feed") or ""
+        row = " · ".join(bits)
+        if name and name.lower() != source_label(s).lower():
+            row += f"（{name}）"
+        rows.append(row)
+    return "\n".join(rows)
 
 
 class WatchApp:
@@ -413,7 +453,12 @@ class WatchApp:
         src = snap.get("latency_source") or ""
         kind = snap.get("latency_feed_kind") or ""
         # 1.0.7/1.0.8：延迟旁标出行情源（dxFeed / Rithmic）；名字优先实时探针，否则 app 日志
-        self.lat_caption.configure(text=f"{kind} 延迟" if kind in ("dxFeed", "Rithmic") else "延迟")
+        multi = sources_text(snap)
+        # 1.0.9：多个行情源时标签只写“行情延迟”，各源名字写在数字旁边
+        if multi:
+            self.lat_caption.configure(text="行情延迟")
+        else:
+            self.lat_caption.configure(text=f"{kind} 延迟" if kind in ("dxFeed", "Rithmic") else "延迟")
         if src == "live":
             self.chip.configure(text="实时延迟", bg=ACCENT_SOFT, fg=ACCENT)
         elif src == "log":
@@ -431,6 +476,8 @@ class WatchApp:
             else:
                 text = f"{snap['median']} ms · {age}"
             self.lat_value.configure(text=text, fg=MUTED if snap.get("latency_stale") or snap.get("normal") else INK)
+        elif multi:
+            self.lat_value.configure(text=multi, fg=INK)
         else:
             # 1.0.8：有最后一笔 / 峰值时一并显示（读不到就不写）
             bits = [f"{snap['median']} ms"]
@@ -550,6 +597,7 @@ class WatchApp:
             ("订单延迟", order_text),
             ("延迟来源", "实时探针" if src == "live" else ("app 日志" if src == "log" else "—")),
             ("行情源", feed_text(self.snap)),
+            ("各行情源", sources_detail(self.snap)),
             ("实时读不到的原因", self.snap.get("probe_detail") or "—"),
             ("对端", peer),
             ("连接点", item["agent"] or "—"),

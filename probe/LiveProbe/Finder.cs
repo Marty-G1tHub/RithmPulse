@@ -5,7 +5,7 @@ using Microsoft.Diagnostics.Runtime;
 /// <summary>
 /// 找到行情延迟对象。诊断会话只用来拿方法表和字段偏移，随即放开。
 /// 随后按大约 60MB/s 读代际堆，读一块让一块，避免把机器打满。
-/// 读到正数，或者已经有两个有效对象，就停。命中的段一并返回。
+/// 1.0.9 起优先用 ClrMD 列出的全部 adapter 地址；列不出时才按方法表扫堆（读到正数或两个对象就停）。命中的段一并返回。
 /// exclude 里是已确认不再更新的旧对象地址，扫描时跳过它们，继续往后找（1.0 修复 S2）。
 /// </summary>
 internal static class Finder
@@ -23,18 +23,48 @@ internal static class Finder
 
     internal static ScanResult Find(int pid, nint handle, IReadOnlySet<ulong>? exclude = null)
     {
-        if (!TryPrepare(pid, out var shape, out var ranges, out var feeds, out var extras))
+        if (!TryPrepare(pid, out var shape, out var ranges, out var adapters, out var feeds, out var extras))
             return ScanResult.Empty;
-        var result = Scan(handle, shape, ranges, exclude, feeds, extras);
-        return result;
+        // 1.0.9：ClrMD 已经列出全部 adapter，直接逐个校验，不再扫到第一个正数就停，免得漏掉第二个行情源。
+        var direct = FromAdapters(handle, shape, ranges, adapters, exclude, feeds, extras);
+        if (direct.Slots.Count > 0)
+            return direct;
+        return Scan(handle, shape, ranges, exclude, feeds, extras);
+    }
+
+    static ScanResult FromAdapters(
+        nint handle, Shape shape, List<(ulong Start, ulong End)> ranges, List<ulong> adapters,
+        IReadOnlySet<ulong>? exclude, IReadOnlyDictionary<ulong, string> feeds, IReadOnlyDictionary<ulong, Extras> extras)
+    {
+        var slots = new List<Slot>();
+        var hitRanges = new List<(ulong Start, ulong End)>();
+        foreach (ulong obj in adapters)
+        {
+            if (exclude != null && exclude.Contains(obj))
+                continue;
+            // 诊断会话没挂起进程，地址可能已被 GC 搬走：方法表对得上才收
+            if (!ReadU64(handle, obj, out ulong mt) || mt != shape.Mt)
+                continue;
+            if (!Accept(handle, obj, shape, out _))
+                continue;
+            feeds.TryGetValue(obj, out var feed);
+            extras.TryGetValue(obj, out var extra);
+            slots.Add(new Slot(obj, shape.Mt, shape.MarketOff, shape.OrdersOff, feed ?? "", extra.Last, extra.Peak, extra.Median));
+            foreach (var r in ranges)
+                if (obj >= r.Start && obj < r.End && !hitRanges.Contains(r))
+                    hitRanges.Add(r);
+        }
+        Log($"direct slots={slots.Count} of adapters={adapters.Count}");
+        return new ScanResult(slots, shape, hitRanges);
     }
 
     static bool TryPrepare(
-        int pid, out Shape shape, out List<(ulong Start, ulong End)> ranges,
+        int pid, out Shape shape, out List<(ulong Start, ulong End)> ranges, out List<ulong> adapters,
         out Dictionary<ulong, string> feeds, out Dictionary<ulong, Extras> extras)
     {
         shape = default;
         ranges = new List<(ulong, ulong)>();
+        adapters = new List<ulong>();
         feeds = new Dictionary<ulong, string>();
         extras = new Dictionary<ulong, Extras>();
         DataTarget? target = null;
@@ -69,7 +99,7 @@ internal static class Finder
             }
             // 1.0.8：趁诊断会话还在，尽量认出每个 ConnectorLatencyAdapter 对应的连接器名，
             // 以及能稳妥读到的 last / peak（读不到就空着，不猜）。
-            DiscoverFeeds(runtime, shape.Mt, feeds, extras);
+            DiscoverFeeds(runtime, shape.Mt, adapters, feeds, extras);
             Log($"layout {sw.ElapsedMilliseconds}ms ranges={ranges.Count} marketOff={shape.MarketOff} ordersOff={shape.OrdersOff} feeds={feeds.Count} extras={extras.Count}");
             return ranges.Count > 0;
         }
@@ -81,11 +111,13 @@ internal static class Finder
     }
 
     /// <summary>
-    /// 1.0.8：用 ClrMD 枚举 ConnectorLatencyAdapter，按字段名启发式取连接器名和 last/peak。
-    /// 名字对不上或读失败时静默跳过，不影响原有按方法表扫堆的路径。
+    /// 1.0.9：用 ClrMD 枚举全部 ConnectorLatencyAdapter，记下地址；连接器名只收白名单关键词
+    /// （FeedName.LooksLikeFeed），沿引用链广度优先找，托管类型名里的 DxFeed / Rithmic 作旁证。
+    /// last/peak 只认字段名同时带 last|peak 和 latency|delay 的，或 TimeSpan。认不出就空着，不猜。
+    /// 每个 adapter 一行日志：地址、名字或 unnamed、依据。
     /// </summary>
     static void DiscoverFeeds(
-        ClrRuntime runtime, ulong mt,
+        ClrRuntime runtime, ulong mt, List<ulong> adapters,
         Dictionary<ulong, string> feeds, Dictionary<ulong, Extras> extras)
     {
         ClrHeap? heap;
@@ -93,137 +125,122 @@ internal static class Finder
         catch { return; }
         if (heap == null || !heap.CanWalkHeap)
             return;
-        int seen = 0;
         try
         {
             foreach (ClrObject obj in heap.EnumerateObjects())
             {
                 if (!obj.IsValid || obj.Type == null || obj.Type.MethodTable != mt)
                     continue;
-                seen++;
-                string? name = NameFrom(obj);
+                adapters.Add(obj.Address);
+                var (name, via) = NameFrom(obj);
                 if (!string.IsNullOrEmpty(name))
                     feeds[obj.Address] = Sanitize(name!);
                 var extra = ExtrasFrom(obj);
                 if (extra.Last.HasValue || extra.Peak.HasValue || extra.Median.HasValue)
                     extras[obj.Address] = extra;
+                Log($"adapter 0x{obj.Address:x} feed={(string.IsNullOrEmpty(name) ? "unnamed" : Sanitize(name!))} via={via}"
+                    + $" last={extra.Last?.ToString() ?? "-"} peak={extra.Peak?.ToString() ?? "-"} median={extra.Median?.ToString() ?? "-"}");
             }
         }
         catch (Exception ex)
         {
             Log("feed discover: " + ex.GetType().Name + ": " + ex.Message);
         }
-        Log($"feed walk adapters={seen} named={feeds.Count}");
+        Log($"feed walk adapters={adapters.Count} named={feeds.Count}");
     }
 
-    static string? NameFrom(ClrObject obj)
+    const int NameDepth = 3;
+    const int NameNodes = 300;
+
+    /// <summary>
+    /// 从 adapter 出发广度优先（最多 3 跳、300 个对象），优先走类型名像 Connector / DxFeed / Rithmic 的引用。
+    /// 任何字段里的字符串只要过白名单就收，最浅的优先。类型名旁证与字符串冲突时信类型名。
+    /// </summary>
+    static (string? Name, string Via) NameFrom(ClrObject adapter)
     {
-        if (obj.Type == null)
-            return null;
-        // 直接的字符串字段（Name / Title / …）
-        foreach (ClrInstanceField field in obj.Type.Fields)
+        if (adapter.Type == null)
+            return (null, "no-type");
+        var queue = new Queue<(ClrObject Obj, int Depth, string Path)>();
+        var visited = new HashSet<ulong> { adapter.Address };
+        queue.Enqueue((adapter, 0, "adapter"));
+        string hint = "", hintPath = "";
+        string? found = null;
+        string foundPath = "";
+        int nodes = 0;
+        while (queue.Count > 0 && nodes < NameNodes)
         {
-            if (!field.IsObjectReference)
+            var (o, depth, path) = queue.Dequeue();
+            nodes++;
+            if (o.Type == null)
                 continue;
-            string fname = field.Name ?? "";
-            if (!IsNameish(fname))
-                continue;
-            try
+            if (depth > 0 && hint == "")
             {
-                if (field.Type?.Name == "System.String")
+                string k = FeedName.KindOfType(o.Type.Name);
+                if (k != "")
                 {
-                    string? s = obj.ReadStringField(fname);
-                    if (LooksLikeFeed(s))
-                        return s;
+                    hint = k;
+                    hintPath = path + ":" + o.Type.Name;
                 }
             }
-            catch { }
-        }
-        // 引用字段再挖一层 Name / ConnectorName（连接器对象）
-        foreach (ClrInstanceField field in obj.Type.Fields)
-        {
-            if (!field.IsObjectReference)
-                continue;
-            string fname = field.Name ?? "";
-            try
+            var next = new List<(ClrObject, string, bool)>();
+            foreach (ClrInstanceField field in o.Type.Fields)
             {
-                ClrObject child = obj.ReadObjectField(fname);
-                if (!child.IsValid || child.Type == null || child.IsNull)
+                if (!field.IsObjectReference)
                     continue;
-                string? s = StringProps(child);
-                if (LooksLikeFeed(s))
-                    return s;
-                // 再往下挖一层（例如 Adapter → Manager → Connector）
-                foreach (ClrInstanceField sub in child.Type.Fields)
+                string fname = field.Name ?? "";
+                ClrObject child;
+                try { child = o.ReadObjectField(fname); }
+                catch { continue; }
+                if (child.IsNull || !child.IsValid || child.Type == null)
+                    continue;
+                if (child.Type.IsString)
                 {
-                    if (!sub.IsObjectReference)
+                    if (found != null)
                         continue;
-                    try
+                    string? s;
+                    try { s = child.AsString(256); }
+                    catch { continue; }
+                    if (FeedName.LooksLikeFeed(s))
                     {
-                        ClrObject grand = child.ReadObjectField(sub.Name ?? "");
-                        if (!grand.IsValid || grand.IsNull)
-                            continue;
-                        s = StringProps(grand);
-                        if (LooksLikeFeed(s))
-                            return s;
+                        found = s!.Trim();
+                        foundPath = path + "." + fname;
                     }
-                    catch { }
+                    continue;
                 }
+                if (depth >= NameDepth || !visited.Add(child.Address))
+                    continue;
+                string tn = child.Type.Name ?? "";
+                bool likely = tn.Contains("Connector", StringComparison.OrdinalIgnoreCase)
+                    || FeedName.KindOfType(tn) != ""
+                    || fname.Contains("connector", StringComparison.OrdinalIgnoreCase);
+                next.Add((child, path + "." + fname, likely));
             }
-            catch { }
+            // 连接器方向的引用先排队
+            foreach (var (c, p, likely) in next.Where(n => n.Item3).Concat(next.Where(n => !n.Item3)))
+                queue.Enqueue((c, depth + 1, p));
+            if (found != null && hint != "")
+                break;
+            if (found != null && depth >= 1)
+                break;
         }
-        return null;
-    }
-
-    static string? StringProps(ClrObject obj)
-    {
-        if (obj.Type == null)
-            return null;
-        foreach (ClrInstanceField field in obj.Type.Fields)
+        if (found != null)
         {
-            if (!field.IsObjectReference || field.Type?.Name != "System.String")
-                continue;
-            string fname = field.Name ?? "";
-            if (!IsNameish(fname) && !fname.Contains("connector", StringComparison.OrdinalIgnoreCase))
-                continue;
-            try
-            {
-                string? s = obj.ReadStringField(fname);
-                if (LooksLikeFeed(s))
-                    return s;
-            }
-            catch { }
+            string kind = FeedName.KindOf(found);
+            if (hint != "" && kind != "" && kind != hint)
+                return (hint, $"type {hintPath} (string '{Sanitize(found)}' at {foundPath} disagreed)");
+            return (found, "string " + foundPath);
         }
-        return null;
-    }
-
-    static bool IsNameish(string name) =>
-        name.Contains("name", StringComparison.OrdinalIgnoreCase)
-        || name.Contains("title", StringComparison.OrdinalIgnoreCase)
-        || name.Contains("caption", StringComparison.OrdinalIgnoreCase)
-        || name.Equals("Id", StringComparison.OrdinalIgnoreCase);
-
-    static bool LooksLikeFeed(string? s)
-    {
-        if (string.IsNullOrWhiteSpace(s))
-            return false;
-        s = s.Trim();
-        if (s.Length is < 2 or > 120)
-            return false;
-        // 明显不是连接器名的托管类型名等丢掉
-        if (s.Contains("Latency", StringComparison.OrdinalIgnoreCase) && s.Contains("."))
-            return false;
-        if (s.StartsWith("OFT.", StringComparison.Ordinal) || s.StartsWith("ATAS.", StringComparison.Ordinal))
-            return false;
-        return true;
+        if (hint != "")
+            return (hint, "type " + hintPath);
+        return (null, $"none nodes={nodes}");
     }
 
     static string Sanitize(string s) =>
         s.Replace('\t', ' ').Replace('\r', ' ').Replace('\n', ' ').Trim();
 
     /// <summary>
-    /// 在 Adapter 及其一跳引用上找名字像 Last / Peak / Median 的数值字段。
-    /// TimeSpan 按 TotalMilliseconds；double/float 直接取。读不到或离谱就当没有。
+    /// 在 Adapter 及其一跳引用上找 last / peak / median。字段名必须同时像“最后/峰值”和“延迟”，
+    /// 或者是 median；TimeSpan 按毫秒，double/float/int 直接取。读不到就当没有。
     /// </summary>
     static Extras ExtrasFrom(ClrObject obj)
     {
@@ -234,26 +251,31 @@ internal static class Finder
 
     static void CollectNumeric(ClrObject obj, ref int? last, ref int? peak, ref int? median, int depth)
     {
-        if (!obj.IsValid || obj.Type == null || depth > 2)
+        if (!obj.IsValid || obj.Type == null || depth > 1)
             return;
         foreach (ClrInstanceField field in obj.Type.Fields)
         {
             string fname = field.Name ?? "";
             try
             {
-                if (IsNumericElement(field.ElementType))
+                string kind = FeedName.ExtraKind(fname);
+                if (kind != "" && IsNumericElement(field.ElementType))
                 {
                     int? ms = ReadNumericMs(obj, fname, field.ElementType);
-                    if (ms == null)
-                        continue;
-                    AssignExtra(fname, ms.Value, ref last, ref peak, ref median);
+                    if (ms != null)
+                        AssignExtra(kind, ms.Value, ref last, ref peak, ref median);
                 }
-                else if (field.IsObjectReference && depth < 2)
+                else if (kind != "" && field.Type?.Name == "System.TimeSpan")
                 {
-                    if (field.Type?.IsValueType == true)
-                        continue;
+                    long ticks = obj.ReadValueTypeField(fname).ReadField<long>("_ticks");
+                    double ms = TimeSpan.FromTicks(ticks).TotalMilliseconds;
+                    if (ms >= 0 && ms < 3_600_000)
+                        AssignExtra(kind, (int)Math.Round(ms), ref last, ref peak, ref median);
+                }
+                else if (field.IsObjectReference && depth < 1)
+                {
                     ClrObject child = obj.ReadObjectField(fname);
-                    if (child.IsValid && !child.IsNull)
+                    if (child.IsValid && !child.IsNull && child.Type is { IsString: false })
                         CollectNumeric(child, ref last, ref peak, ref median, depth + 1);
                 }
             }
@@ -261,15 +283,15 @@ internal static class Finder
         }
     }
 
-    static void AssignExtra(string fname, int ms, ref int? last, ref int? peak, ref int? median)
+    static void AssignExtra(string kind, int ms, ref int? last, ref int? peak, ref int? median)
     {
         if (ms is < 0 or > 3_600_000)
             return;
-        if (fname.Contains("last", StringComparison.OrdinalIgnoreCase) && last == null)
+        if (kind == "last" && last == null)
             last = ms;
-        else if (fname.Contains("peak", StringComparison.OrdinalIgnoreCase) && peak == null)
+        else if (kind == "peak" && peak == null)
             peak = ms;
-        else if (fname.Contains("median", StringComparison.OrdinalIgnoreCase) && median == null)
+        else if (kind == "median" && median == null)
             median = ms;
     }
 
@@ -490,6 +512,16 @@ internal static class Finder
         return true;
     }
 
+    static bool ReadU64(nint handle, ulong addr, out ulong value)
+    {
+        var buf = new byte[8];
+        value = 0;
+        if (!ReadFull(handle, addr, buf))
+            return false;
+        value = BitConverter.ToUInt64(buf, 0);
+        return true;
+    }
+
     static bool ReadByte(nint handle, ulong addr, out byte value)
     {
         var buf = new byte[1];
@@ -533,7 +565,7 @@ internal readonly record struct ScanResult(List<Slot> Slots, Shape Shape, List<(
     internal static ScanResult Empty { get; } = new(new List<Slot>(), default, new List<(ulong, ulong)>());
 }
 
-/// <summary>1.0.8：Feed / Last / Peak / Median 能认出就带上；认不出保持空，不猜。</summary>
+/// <summary>1.0.8：Feed / Last / Peak / Median 能认出就带上；认不出保持空，不猜。1.0.9：Feed 只收白名单名字。</summary>
 internal readonly record struct Slot(
     ulong Obj, ulong Mt, int MarketOff, int OrdersOff,
     string Feed = "", int? Last = null, int? Peak = null, int? Median = null);

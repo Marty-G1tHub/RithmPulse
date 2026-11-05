@@ -58,6 +58,7 @@
 用 ATAS 的 dxFeed 连接时，本程序和 Rithmic 一样只读、不订阅：
 
 - **实时**：LiveProbe 附着 ATAS，读 `ConnectorLatencyAdapter`（界面同一套数）。能认出连接器名时标成“dxFeed 延迟”，并尽量带上最后一笔 / 峰值（读不到就空着，不猜）
+- **双源**：dxFeed 和 Rithmic 同时连着时两路都显示（如“dxFeed 108 ms · Rithmic 571 ms”）；行情源名只认含 dxFeed / Rithmic / TheTradingPit / prop Data 的连接器名，认不出的标“未知”
 - **日志**：ATAS 只在延迟异常或恢复时写 `Latency manager: dxFeed … market data latency`；没有实时数时显示最近一条，详情“行情源”写连接器全名
 - **服务器测速**：节点测速里的“dxFeed”模式测的是到行情口的 TCP/TLS 握手时间，不是订阅延迟，见下方
 

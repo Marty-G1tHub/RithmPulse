@@ -257,6 +257,36 @@ class Collector:
         self.live = LiveWatcher(Path(live_path) if live_path else default_live_path(), clock)
         self.now = now
 
+    @staticmethod
+    def _live_sources(live: dict | None, log_feed: str, rithmic_down: bool) -> tuple[list[dict], dict | None]:
+        """1.0.9：把实时文件里各行情源整理成列表，主读数排第一。
+        名字以实时探针为准，日志名不会覆盖它；只有一个源且探针没认出名字时，才借用 app 日志里最近的连接器名。
+        Rithmic 行情断开时，Rithmic 和认不出的源不采用，dxFeed 照常（1.0.7 起的规则）。"""
+        if not live or not live.get("ok"):
+            return [], None
+        rows = [r for r in live.get("sources") or [live] if LiveWatcher._usable(r)]
+        if not rows:
+            return [], None
+        main_row = rows[-1] if rows[-1]["seq"] == live["seq"] and rows[-1]["stamp"] == live["stamp"] else None
+        out = []
+        for row in rows:
+            item = dict(row)
+            item["feed_from"] = "live" if row.get("feed") else ""
+            if not item.get("feed") and len(rows) == 1 and log_feed:
+                item["feed"], item["feed_from"] = log_feed, "log"
+            item["kind"] = parse.feed_kind(item.get("feed") or "") if item.get("feed") else ""
+            item["main"] = row is main_row
+            if rithmic_down and item["kind"] != "dxFeed":
+                continue
+            out.append(item)
+        if not out:
+            return [], None
+        primary = next((i for i in out if i["main"]), None)
+        if primary is None:
+            primary = next((i for i in out if i["kind"] == "dxFeed"), out[-1])
+        ordered = [primary] + [i for i in out if i is not primary]
+        return ordered, primary
+
     def poll(self) -> dict:
         self.rlog.poll()
         self.app.set_session(self.rlog.session_start)
@@ -268,25 +298,33 @@ class Collector:
         snap["region"] = app["region"]
         snap["peak"] = None
         snap["normal"] = False
-        # 1.0.8：实时行若带连接器名，优先用它；否则仍用 app 日志里的 Latency manager 名
-        live_feed = (live or {}).get("feed") or ""
-        feed = live_feed or app.get("feed") or ""
+        app_feed = app.get("feed") or ""
+        rithmic_down = parse.market_down(plants)
+        sources, primary = self._live_sources(live, app_feed, rithmic_down)
+        use_live = primary is not None
+        if use_live:
+            feed, feed_from = primary["feed"], primary["feed_from"]
+        else:
+            feed, feed_from = app_feed, ("log" if app_feed else "")
         snap["latency_feed"] = feed
         snap["latency_feed_kind"] = parse.feed_kind(feed)
-        # 1.0.7：最近的延迟行来自 dxFeed 时，Rithmic rlog 里的 Market Data 断开与这路行情无关，不拦实时读数
-        down = parse.market_down(plants) and snap["latency_feed_kind"] != "dxFeed"
-        use_live = bool(live and live["ok"]) and not down
+        snap["latency_feed_from"] = feed_from
+        # 1.0.9：每个行情源各自的实时读数（主读数在第一个）；不用实时时为空
+        snap["sources"] = [
+            {k: src[k] for k in ("feed", "kind", "market", "last", "peak")} for src in sources
+        ]
         if use_live:
-            snap["median"] = live["market"]
-            snap["orders"] = live["orders"] if live["orders"] and live["orders"] > 0 else None
-            snap["latency_at"] = live["stamp"][11:19]
+            snap["median"] = primary["market"]
+            orders = primary.get("orders")
+            snap["orders"] = orders if orders and orders > 0 else None
+            snap["latency_at"] = primary["stamp"][11:19]
             snap["latency_source"] = "live"
             snap["latency_age"] = None
             snap["latency_stale"] = False
             # 1.0.8：探针读到的 last / peak（读不到保持 None，不猜）
-            snap["last"] = live.get("last")
-            if live.get("peak") is not None:
-                snap["peak"] = live["peak"]
+            snap["last"] = primary.get("last")
+            if primary.get("peak") is not None:
+                snap["peak"] = primary["peak"]
         else:
             snap["median"] = app["median"]
             snap["orders"] = None
@@ -299,14 +337,15 @@ class Collector:
             age = (now - stamp).total_seconds() if stamp else None
             snap["latency_age"] = age
             snap["latency_stale"] = age is not None and age > LOG_STALE_SEC
+        down = bool(live and live["ok"]) and rithmic_down and not use_live
         snap["stats"] = self.live.stats()
         probe_state = live["state"] if live and live["alive"] else ""
         note = PROBE_STATE_NOTE.get(probe_state, "")
-        if live and live["ok"] and down:
+        if down:
             note = "行情连接已断开，不采用内存读数"
         snap["probe_state"] = probe_state
         snap["probe_state_sec"] = int(live["state_sec"]) if probe_state else None
-        snap["live_market_down"] = bool(live and live["ok"] and down)
+        snap["live_market_down"] = down
         snap["probe_note"] = note
         start = self.rlog.session_start
         snap["latency_started"] = start.strftime(parse.STAMP_FMT) if start else ""

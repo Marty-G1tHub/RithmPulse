@@ -1,5 +1,15 @@
 # Changelog — RithmPulse（原 RithmicWatch）
 
+## 1.0.9.0 — 2026-11-05
+
+修复：dxFeed 延迟旁不显示“dxFeed”；dxFeed 与 Rithmic 同时连接时两路延迟一起显示。
+
+- **行情源名**：LiveProbe 只收含 dxFeed / Rithmic / TheTradingPit / prop Data 的连接器名（白名单），`AX` 这类短码、托管类型名、Latency* 路径、主机名一律不认；沿 Connector 引用链广度优先找，类型名里的 DxFeed / Rithmic 作旁证。每个 adapter 的地址和认出的名字（或 unnamed）写进探针日志。`--selftest` 在 CI 上校验规则
+- **last / peak**：只认字段名同时带 last|peak 与 latency|delay 的数值或 TimeSpan；≤1 ms、比行情延迟小一个数量级的 last 丢掉（不再出现 last=1）
+- **双源**：ClrMD 列出的全部 adapter 逐个采样；实时文件一个行情源一行，主读数仍在最后一行（旧监视器照旧可读）。主窗口显示“dxFeed 108 ms · Rithmic 571 ms”，详情新增“各行情源”；认不出名字的源标“未知”
+- **名字优先级**：实时探针认出的名字优先，app 日志里的旧名字不会覆盖；只有单一来源且探针没认出名字时才借用日志名（详情注明）。Rithmic 行情断开时只丢 Rithmic / 未知源，dxFeed 源照常
+- 缓存格式升为 v5（作废 1.0.8 缓存里可能误认的名字）；1.0.7 的 dxFeed 服务器测速、互斥体与 `%TEMP%` 兼容名不变
+
 ## 1.0.8.0 — 2026-11-05
 
 功能：dxFeed 行情延迟检测增强（读 ATAS 内存，不独立订阅）。撤回 README 研究长文。

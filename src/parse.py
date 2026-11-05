@@ -213,16 +213,12 @@ def parse_app(text: str, not_before: datetime | None = None) -> dict:
 # stamp \t market \t orders \t state \t seq \t changed_age_ms [\t feed \t last \t peak] \n
 # 前 6 列是 1.0–1.0.7 的格式；1.0.8 末尾追加连接器名、最后一笔、峰值（读不到留空）。
 # 解析端：≥6 列且前 6 列合法即认；旧 6 列与新 9 列都通。
+# 1.0.9：一个行情源一行，主读数写在最后一行（旧监视器只读最后一行）；同一次写入 seq 相同。
 LIVE_STATES = {"ok", "stale", "zero", "scanning", "no_atas", "access_denied", "not_found", "error", "incompatible"}
 
 
-def parse_live_text(text: str) -> dict | None:
-    """不完整的行（探针写到一半、乱码）一律返回 None（1.0 修复 G1）。
-    兼容旧 6 列；1.0.8 起允许末尾追加 feed / last / peak（缺列或空串视为没有）。"""
-    if not text.endswith("\n"):
-        return None
-    rows = text.rstrip("\r\n").splitlines()
-    line = rows[-1] if rows else ""
+def parse_live_line(line: str) -> dict | None:
+    """一行实时读数。不合法返回 None。feed 只收白名单连接器名（1.0.9），AX 这类误认名当作没有。"""
     parts = line.split("\t")
     if len(parts) < 6:
         return None
@@ -248,11 +244,33 @@ def parse_live_text(text: str) -> dict | None:
         "state": state,
         "seq": seq,
         "changed_age_ms": changed_age_ms,
-        "feed": feed,
+        "feed": feed if looks_like_feed(feed) else "",
         "last": last,
         "peak": peak,
     }
 
+
+def parse_live_lines(text: str) -> list[dict]:
+    """1.0.9 多行实时文件：每个行情源一行，主读数在最后一行。只收与最后一行同 seq 的完整行。"""
+    if not text.endswith("\n"):
+        return []
+    rows = [parse_live_line(r) for r in text.rstrip("\r\n").splitlines() if r.strip()]
+    if not rows or rows[-1] is None:
+        return []
+    seq = rows[-1]["seq"]
+    return [r for r in rows if r is not None and r["seq"] == seq]
+
+
+def parse_live_text(text: str) -> dict | None:
+    """不完整的行（探针写到一半、乱码）一律返回 None（1.0 修复 G1）。
+    返回主读数（最后一行）；1.0.9 起 "sources" 里是同一次写入的全部行（含主读数，主读数在最后）。
+    兼容旧 6 列 / 1.0.8 的 9 列单行。"""
+    rows = parse_live_lines(text)
+    if not rows:
+        return None
+    primary = dict(rows[-1])
+    primary["sources"] = rows
+    return primary
 
 
 def _ms(text: str) -> int | None:
@@ -318,14 +336,35 @@ def overall(plants: dict) -> tuple[str, str]:
     return "连接中", "ink"
 
 
+FEED_KEYWORDS = ("dxfeed", "rithmic", "thetradingpit", "prop data")
+
+
 def feed_kind(name: str) -> str:
-    """连接器名归类：dxFeed / Rithmic / 其他名字原样 / 空。"""
+    """连接器名归类：dxFeed / Rithmic / 其他名字原样 / 空。TheTradingPit、prop Data 归 dxFeed（1.0.9）。"""
     low = (name or "").lower()
-    if "dxfeed" in low:
+    if "dxfeed" in low or "thetradingpit" in low or "prop data" in low:
         return "dxFeed"
     if "rithmic" in low:
         return "Rithmic"
     return (name or "").strip()
+
+
+def looks_like_feed(name: str) -> bool:
+    """1.0.9：连接器名白名单，与 LiveProbe 的 FeedName.LooksLikeFeed 同一套规则。
+    必须含 dxFeed / Rithmic / TheTradingPit / prop Data；AX 这类短码、类型名、Latency*、URL、主机名一律不要。"""
+    s = (name or "").strip()
+    if not 4 <= len(s) <= 120:
+        return False
+    low = s.lower()
+    if not any(k in low for k in FEED_KEYWORDS):
+        return False
+    if "latency" in low or "://" in low or any(c in s for c in "\\/`<"):
+        return False
+    if " " not in s and "." in s:
+        return False
+    if s.startswith(("OFT.", "ATAS.", "System.")):
+        return False
+    return not any(ord(c) < 32 for c in s)
 
 
 def market_down(plants: dict) -> bool:

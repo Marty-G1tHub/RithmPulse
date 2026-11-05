@@ -165,3 +165,56 @@ def test_live_feed_overrides_app_log_and_carries_last_peak(tree):
     assert snap["latency_source"] == "live" and snap["median"] == 120
     assert snap["latency_feed"] == "dxFeed prop Data" and snap["latency_feed_kind"] == "dxFeed"
     assert snap["last"] == 95 and snap["peak"] == 210
+
+
+def write_live_rows(path, rows, seq=1):
+    """1.0.9：多行实时文件，rows 里最后一个是主读数。每项 (market, feed)。"""
+    text = "".join(
+        f"2026-01-05 12:00:00.000\t{market}\t\tok\t{seq}\t0\t{feed}\t\t\n" for market, feed in rows
+    )
+    path.write_text(text)
+
+
+def test_dual_sources_both_shown(tree):
+    """1.0.9：dxFeed 与 Rithmic 同时连着时两个读数都进快照，主读数排第一。"""
+    (tree.rlog / "rlogs_20260105090000.000").write_text(login_block())
+    (tree.app / "app_20260105.log").write_text(
+        "2026-01-05 10:05:00 WARN Latency manager: Rithmic Paper Trading market data latency: median 700 ms, peak 900 ms\n"
+    )
+    col = make(tree)
+    write_live_rows(tree.live, [(571, "Rithmic[Apex]"), (108, "TheTradingPit dxFeed")])
+    snap = col.poll()
+    assert snap["latency_source"] == "live" and snap["median"] == 108
+    assert snap["latency_feed"] == "TheTradingPit dxFeed" and snap["latency_feed_kind"] == "dxFeed"
+    assert snap["latency_feed_from"] == "live"
+    assert [(s["kind"], s["market"]) for s in snap["sources"]] == [("dxFeed", 108), ("Rithmic", 571)]
+
+
+def test_unnamed_source_is_unknown_not_log_name(tree):
+    """两个源时没名字的那个不借日志名（避免把旧 Rithmic 名贴到别的源上），AX 当作没名字。"""
+    (tree.rlog / "rlogs_20260105090000.000").write_text(login_block())
+    (tree.app / "app_20260105.log").write_text(
+        "2026-01-05 10:05:00 WARN Latency manager: Rithmic Paper Trading market data latency: median 700 ms, peak 900 ms\n"
+    )
+    col = make(tree)
+    write_live_rows(tree.live, [(571, "AX"), (108, "dxFeed prop Data")])
+    snap = col.poll()
+    assert [(s["feed"], s["kind"]) for s in snap["sources"]] == [("dxFeed prop Data", "dxFeed"), ("", "")]
+    assert snap["latency_feed"] == "dxFeed prop Data"
+
+
+def test_rithmic_down_keeps_dxfeed_source(tree):
+    """Rithmic 行情断开：Rithmic 源不采用，dxFeed 源照常。"""
+    text = login_block() + alert("MarketData", "ConnectionClosed", stamp="2026-01-05 10:00:00")
+    (tree.rlog / "rlogs_20260105090000.000").write_text(text)
+    col = make(tree)
+    # 主读数是 Rithmic，但它断了：改用 dxFeed
+    write_live_rows(tree.live, [(108, "dxFeed prop Data"), (571, "Rithmic[Apex]")])
+    snap = col.poll()
+    assert snap["latency_source"] == "live" and snap["median"] == 108
+    assert [s["kind"] for s in snap["sources"]] == ["dxFeed"]
+    assert not snap["live_market_down"]
+    # 只剩 Rithmic 时照旧拦下
+    write_live_rows(tree.live, [(571, "Rithmic[Apex]")], seq=2)
+    snap = col.poll()
+    assert snap["latency_source"] != "live" and snap["live_market_down"]

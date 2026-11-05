@@ -135,3 +135,47 @@ def test_live_line_with_feed_last_peak():
     assert got["feed"] == "Rithmic Paper" and got["last"] is None and got["peak"] is None
     # 多于 9 列也只取前几列相关字段（容错），但至少 6 列
     assert parse.parse_live_text("a\tb\tc\n") is None
+
+
+def test_looks_like_feed_whitelist():
+    """1.0.9：连接器名白名单，AX 这类短码、类型名、主机名都不算。"""
+    for good in ("dxFeed prop Data", "Rithmic[Apex]", "TheTradingPit dxFeed", "Rithmic Paper Trading"):
+        assert parse.looks_like_feed(good), good
+    for bad in ("AX", "ax", "", "  ", "dx", "A1B2", "Id", "OFT.DxFeed.DxFeedConnector",
+                "OFT.Platform.Managers.Connections.ConnectorLatencyAdapter", "dxFeed latency manager",
+                "get-prod-dxlink-rt.dxfeed.com", "wss://demo.dxfeed.com/webservice", "x" * 121 + "dxfeed"):
+        assert not parse.looks_like_feed(bad), bad
+    assert parse.feed_kind("TheTradingPit dxFeed") == "dxFeed"
+    assert parse.feed_kind("prop Data") == "dxFeed"
+
+
+def test_live_feed_AX_is_dropped():
+    """1.0.8 探针误认的 AX 不当名字用。"""
+    got = parse.parse_live_text("2026-11-05 11:16:47.072\t109\t\tok\t47\t3000\tAX\t1\t\n")
+    assert got["market"] == 109 and got["feed"] == ""
+
+
+def test_live_multi_line():
+    """1.0.9：每个行情源一行，主读数在最后一行；只收同 seq 的行。"""
+    text = (
+        "2026-11-05 11:16:47.072\t571\t\tok\t48\t0\tRithmic[Apex]\t\t\n"
+        "2026-11-05 11:16:47.072\t108\t\tok\t48\t0\tdxFeed prop Data\t\t\n"
+    )
+    got = parse.parse_live_text(text)
+    assert got["market"] == 108 and got["feed"] == "dxFeed prop Data" and got["seq"] == 48
+    assert [s["feed"] for s in got["sources"]] == ["Rithmic[Apex]", "dxFeed prop Data"]
+    assert [s["market"] for s in got["sources"]] == [571, 108]
+    # 别的 seq 的残行不收
+    mixed = "2026-11-05 11:16:46.000\t500\t\tok\t47\t0\tRithmic[Apex]\t\t\n" + text.splitlines(True)[1]
+    got = parse.parse_live_text(mixed)
+    assert len(got["sources"]) == 1 and got["market"] == 108
+    # 主行坏了整份不收
+    assert parse.parse_live_text(text.splitlines(True)[0] + "garbage\n") is None
+
+
+def test_live_old_single_line_still_parses():
+    """旧 6 列 / 1.0.8 的 9 列单行仍然可读，sources 里就是它自己。"""
+    for line in ("2026-01-05 12:00:00.123\t146\t12\tok\t7\t500\n",
+                 "2026-01-05 12:00:00.123\t146\t12\tok\t7\t500\tdxFeed prop Data\t95\t210\n"):
+        got = parse.parse_live_text(line)
+        assert got["market"] == 146 and len(got["sources"]) == 1
