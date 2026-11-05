@@ -12,6 +12,7 @@
 - 主窗口：从 ATAS app 日志的 `Latency manager: <连接器> market data latency` 取出行情源，延迟旁标“dxFeed 延迟” / “Rithmic 延迟”，详情新增“行情源”；最近的延迟来自 dxFeed 时，Rithmic rlog 的 Market Data 断开不再拦住实时读数
 - 详情“上次节点测速”加 dxFeed 一段；只测一部分时其余保留上次结果
 - 原因文案中性化（“行情连接（Rithmic / dxFeed）还没建立”）；兼容名称（互斥体、%TEMP% 文件）不变
+- 文档：README 加入「dxFeed 实时延迟怎么读」（单笔公式、桶中位数、界面档位、排查与程序集；说明 LiveProbe 读的是 ATAS 内存，不独立订阅）
 
 ## 1.0.6.0 — 2026-10-31
 
