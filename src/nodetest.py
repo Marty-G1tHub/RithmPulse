@@ -448,21 +448,22 @@ def last_path() -> Path:
     return app_dir() / "nodetest.json"
 
 
-def merge_last(data: dict | None, report: Report | None = None, rithmic=None) -> dict:
-    """把这次的结果并进上次的记录。只测了其中一种（ATAS 节点 / Rithmic 网关）时，另一种保留上次的。"""
+def merge_last(data: dict | None, report: Report | None = None, rithmic=None, dxfeed=None) -> dict:
+    """把这次的结果并进上次的记录。只测了其中一部分（ATAS 节点 / Rithmic 网关 / dxFeed）时，其余保留上次的。"""
     data = dict(data or {})
     if report is not None:
-        rest = data.get("rithmic")
+        rest = {k: data[k] for k in ("rithmic", "dxfeed") if data.get(k)}
         data = report.summary()
-        if rest:
-            data["rithmic"] = rest
+        data.update(rest)
     if rithmic is not None:
         data["rithmic"] = rithmic.summary()
+    if dxfeed is not None:
+        data["dxfeed"] = dxfeed.summary()
     return data
 
 
-def save_last(report: Report | None = None, rithmic=None) -> None:
-    data = merge_last(load_last(), report, rithmic)
+def save_last(report: Report | None = None, rithmic=None, dxfeed=None) -> None:
+    data = merge_last(load_last(), report, rithmic, dxfeed)
     if not data:
         return
     path = last_path()
@@ -482,12 +483,13 @@ def load_last() -> dict | None:
         return None
     if not isinstance(data, dict):
         return None
-    ok = isinstance(data.get("when"), str) or isinstance(data.get("rithmic"), dict)
+    ok = (isinstance(data.get("when"), str) or isinstance(data.get("rithmic"), dict)
+          or isinstance(data.get("dxfeed"), dict))
     return data if ok else None
 
 
 def last_text(data: dict | None) -> str:
-    """详情页“上次节点测速”一栏：ATAS 节点和 Rithmic 网关各一段。"""
+    """详情页“上次节点测速”一栏：ATAS 节点、Rithmic 网关、dxFeed 各一段。"""
     if not data:
         return "还没测过（按“节点测速”或 Ctrl+T）"
     lines: list[str] = []
@@ -514,6 +516,18 @@ def last_text(data: dict | None) -> str:
             lines.append(f"Rithmic {PROXY_NOTE}")
         if rith.get("cancelled"):
             lines.append("（Rithmic 测速中途取消）")
+    dx = data.get("dxfeed")
+    if isinstance(dx, dict):
+        when = str(dx.get("when", ""))[5:16]
+        if dx.get("best"):
+            lines.append(f"dxFeed 推荐 {dx['best']}（{dx.get('best_host', '')}）· {when}")
+        else:
+            lines.append(f"dxFeed：没有可用的行情口 · {when}")
+        lines.append(str(dx.get("reason") or ""))
+        if dx.get("proxy"):
+            lines.append(f"dxFeed {PROXY_NOTE}")
+        if dx.get("cancelled"):
+            lines.append("（dxFeed 测速中途取消）")
     if not lines:
         return "还没测过（按“节点测速”或 Ctrl+T）"
     return "\n".join(x for x in lines if x)

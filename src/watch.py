@@ -64,6 +64,8 @@ def blank_snapshot() -> dict:
         "latency_source": "",
         "latency_age": None,
         "latency_stale": False,
+        "latency_feed": "",
+        "latency_feed_kind": "",
         "stats": None,
         "probe_state": "",
         "probe_note": "",
@@ -73,6 +75,16 @@ def blank_snapshot() -> dict:
         "source": "",
         "when": "",
     }
+
+
+def feed_text(snap: dict) -> str:
+    """行情源：dxFeed / Rithmic / 未知。只来自 app 日志，ATAS 只在延迟异常或恢复时才写这一行。"""
+    name = snap.get("latency_feed") or ""
+    if not name:
+        return "未知（app 日志里还没有带名字的延迟记录）"
+    kind = snap.get("latency_feed_kind") or ""
+    label = kind if kind and kind.lower() != name.lower() else name
+    return f"{label}（{name}）" if label != name else name
 
 
 class WatchApp:
@@ -365,8 +377,8 @@ class WatchApp:
         self.nodewin = nodewin.NodeTestWindow(self.root, self.nodetest_tools, on_done=self._nodetest_done, dpi=self.dpi)
         return "break"
 
-    def _nodetest_done(self, report, rithmic=None) -> None:
-        self.last_test = nodetest.merge_last(self.last_test, report, rithmic)
+    def _nodetest_done(self, report, rithmic=None, dxfeed=None) -> None:
+        self.last_test = nodetest.merge_last(self.last_test, report, rithmic, dxfeed)
         self._paint_page()
 
     def cancel(self) -> None:
@@ -398,6 +410,9 @@ class WatchApp:
         region = snap.get("region") or "未选择服务器"
         self.sub.configure(text=region)
         src = snap.get("latency_source") or ""
+        kind = snap.get("latency_feed_kind") or ""
+        # 1.0.7：延迟旁标出行情源（dxFeed / Rithmic），名字来自 ATAS app 日志的 Latency manager 行
+        self.lat_caption.configure(text=f"{kind} 延迟" if kind in ("dxFeed", "Rithmic") else "延迟")
         if src == "live":
             self.chip.configure(text="实时延迟", bg=ACCENT_SOFT, fg=ACCENT)
         elif src == "log":
@@ -422,7 +437,7 @@ class WatchApp:
         if self._list_token() != self._list_drawn:
             self._paint_list()
         self._paint_page()
-        source = snap.get("source") or "还没有 Rithmic 日志"
+        source = snap.get("source") or ("没有 Rithmic 日志（行情源 dxFeed）" if kind == "dxFeed" else "还没有 Rithmic 日志")
         mode = "live" if src == "live" else ("log" if src == "log" else "—")
         extra = []
         note = snap.get("probe_note") or self.probe_note
@@ -520,6 +535,7 @@ class WatchApp:
             ("本机时钟偏移", offset_text),
             ("订单延迟", order_text),
             ("延迟来源", "实时探针" if src == "live" else ("app 日志" if src == "log" else "—")),
+            ("行情源", feed_text(self.snap)),
             ("实时读不到的原因", self.snap.get("probe_detail") or "—"),
             ("对端", peer),
             ("连接点", item["agent"] or "—"),

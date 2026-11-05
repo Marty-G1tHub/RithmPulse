@@ -29,14 +29,14 @@
 
 | 位置 | 内容 |
 |------|------|
-| 顶栏左侧 | 总体状态（已连接 / 部分断开 / 已断开 / 连接中 / 等待日志）和行情延迟 |
+| 顶栏左侧 | 总体状态（已连接 / 部分断开 / 已断开 / 连接中 / 等待日志）和行情延迟；知道行情源时标成“dxFeed 延迟”或“Rithmic 延迟” |
 | 顶栏右侧 | 延迟来源（实时 / 日志）和本次会话的登陆时长 |
 | 左侧列表 | Market Data、Repository、Trading System、PnL 四个连接 |
-| 右侧详情 | 选中连接的状态、失败原因、对端地址、配置域名；延迟的峰值、采样时间、近 5 分钟分布、本机时钟偏移 |
+| 右侧详情 | 选中连接的状态、失败原因、对端地址、配置域名；延迟的峰值、采样时间、近 5 分钟分布、本机时钟偏移、行情源 |
 | 底栏 | 回退到日志时最前面写“读不到实时延迟：<原因>”，然后是后台错误计数、当前 rlog 文件、版本、延迟来源 |
 | 详情“实时读不到的原因” | 底栏原因的完整说明和处理办法 |
-| 顶栏右侧“节点测速”按钮 | 手动测一次 ATAS 节点和 / 或 Rithmic 网关，见下方“节点测速” |
-| 详情“上次节点测速” | 上次推荐的节点和 Rithmic 网关、时间和原因 |
+| 顶栏右侧“节点测速”按钮 | 手动测一次 ATAS 节点、Rithmic 网关和 / 或 dxFeed 服务器，见下方“节点测速” |
+| 详情“上次节点测速” | 上次推荐的 ATAS 节点、Rithmic 网关和 dxFeed 行情口，时间和原因 |
 
 左侧四个连接是固定版面，不滚动；右侧详情内容多时用滚轮滚动，每秒刷新不会把位置弹回顶部。
 
@@ -49,6 +49,8 @@
 1. **实时**：ATAS 在运行时，内置的 LiveProbe 只读附着 ATAS 进程，找到 `ConnectorLatencyAdapter`，之后每秒读一次行情延迟。数值 60 秒没变化视为停滞，不再当实时数使用
 2. **日志**：ATAS 只在延迟异常或恢复时往 app 日志写一行。没有实时数时显示最近一条，并标出是多久之前的
 
+**行情源**：ATAS 写延迟日志时带着连接器名，例如 `Latency manager: dxFeed prop Data market data latency: median 1394 ms, peak 1394 ms`。程序从最近一条延迟记录里取出这个名字，在延迟旁标“dxFeed 延迟” / “Rithmic 延迟”，详情“行情源”写全名；还没有带名字的记录时显示“未知”。实时探针读的是 ATAS 当前行情连接的延迟，本身不带连接器名，所以行情源只来自 app 日志（ATAS 只在延迟异常或恢复时写这一行）。最近的延迟记录来自 dxFeed 时，Rithmic rlog 里 Market Data 的断开不再拦住实时读数。
+
 行情延迟的含义大致是「本机收到时间 − 服务器时间戳」，所以本机时钟偏多少，读数就偏多少。详情页显示的「本机时钟偏移」用来判断这一点。
 
 ## 节点测速
@@ -57,7 +59,8 @@
 
 - **ATAS 节点**：逐个测 ATAS 的 Rithmic 节点（F2 / E2 / R2 / T2），推荐评分最低的一个
 - **Rithmic 网关**：测 Rithmic Paper Trading 全部 15 个网关的所有服务器地址，推荐最快的网关（见下方“Rithmic 网关”）
-- **全部**（默认）：先测 ATAS 节点，再测 Rithmic 网关。两段串行，不会互相干扰
+- **dxFeed**：测 dxFeed 的 dxLink、TTP 行情口和合约表、登录服务器，推荐最快的行情口（见下方“dxFeed 服务器”）
+- **全部**（默认）：依次测 ATAS 节点、Rithmic 网关、dxFeed 服务器。各段串行，不会互相干扰
 
 只在按下时测一次，不会在后台持续测；测速在后台线程里跑，主窗口照常刷新；关掉测速窗口或主窗口会立即取消。测速窗口里 `F5` 重测，`Esc` 关闭。
 
@@ -128,11 +131,29 @@ python tools\gen_rithmic_nodes.py
 
 重新生成 `src/rithmic_nodes.py`（这个文件不要手改），再构建即可。`python tools\gen_rithmic_nodes.py --check` 只检查它是否最新，测试里也会检查。
 
+### dxFeed 服务器
+
+内置的 dxFeed 地址（编进程序，不读外部配置）：
+
+| 名称 | 地址 | 测法 | 用途 |
+|------|------|------|------|
+| dxLink RT | `get-prod-dxlink-rt.dxfeed.com:443` | TCP + TLS | 行情口（dxLink WebSocket 实时行情） |
+| TTP HTTPS | `trading-dxfeed.thetradingpit.com:443` | TCP + TLS | 行情口（The Trading Pit） |
+| TTP FRA 6450 | `54.93.62.212:6450` | 只测 TCP | 行情口（TTP 法兰克福） |
+| IPF | `get-prod-ipf.dxfeed.com:443` | TCP + TLS | 合约表，非行情，不参与推荐 |
+| Auth | `authdxfeed.volumetricatrading.com:443` | TCP + TLS | 登录口，非行情，不参与推荐 |
+
+- 每个域名解析一次 DNS；443 口做 3 次 TCP + TLS 握手（SNI 为域名，只计时握手，不校验证书、不发送任何数据、不订阅行情、不需要账号），6450 口连 TCP 3 次。有界并发，关窗随时取消
+- TLS 时间从开始连接算起（相当于 curl 的 `time_appconnect`），超时：TCP 6 秒、TLS 共 8 秒、6450 TCP 3 秒
+- 评分：443 口 `TLS 平均 + 失败% × 20`；TCP 能连但 TLS 握不成功为“不推荐”（`10000 + TCP 平均`）；完全连不上为“不可用”。6450 口 `TCP 平均 + 失败% × 20`。推荐评分最低的行情口
+- 代理 / TUN：域名解析到 198.18.0.0/15（fake-ip）、TCP 握手 < 2 ms，或 TCP 不到 TLS 的十分之一时提示“结果可能被代理/TUN 干扰”。TLS 要和真实服务器握手，经代理时仍可比较；只测 TCP 的 6450 口被代理接住时测到的只是本机代理，不参与推荐。要测直连，可把 `*.dxfeed.com`、`*.thetradingpit.com`、`*.volumetricaprop.com`、`*.volumetricatrading.com` 设为直连后再测
+- 443 口按 TLS（约 2 个往返）评分、6450 口按 TCP（1 个往返）评分，两者同时可用时原因里会写明口径不同
+
 ### 内置、上次结果
 
-ATAS 节点和 Rithmic 网关列表都编进程序里，仍然是单文件 exe，不需要 PyInstaller 附加数据，也不读任何外部节点配置文件（`nodes.json` 之类即使存在也忽略）。
+ATAS 节点、Rithmic 网关和 dxFeed 服务器列表都编进程序里，仍然是单文件 exe，不需要 PyInstaller 附加数据，也不读任何外部节点配置文件（`nodes.json` 之类即使存在也忽略）。
 
-结果保存在 `%LOCALAPPDATA%\RithmPulse\nodetest.json`，主窗口详情的“上次节点测速”显示推荐的 ATAS 节点和 Rithmic 网关、时间和原因；只测了其中一种时，另一种保留上次的结果。
+结果保存在 `%LOCALAPPDATA%\RithmPulse\nodetest.json`，主窗口详情的“上次节点测速”显示推荐的 ATAS 节点、Rithmic 网关和 dxFeed 行情口，时间和原因；只测了其中一部分时，其余保留上次的结果。
 
 ## 读写的文件
 
@@ -169,7 +190,7 @@ ATAS 节点和 Rithmic 网关列表都编进程序里，仍然是单文件 exe�
 | ATAS 版本不兼容（内存里找不到延迟对象的类型） | 这个版本的 ATAS 改了内部结构，请反馈 ATAS 版本号和 `%TEMP%\ATASX-liveprobe.log` |
 | 正在扫描 ATAS 内存（已 N 秒） | 第一次查找延迟对象，通常几秒到一分钟 |
 | 内存里还没找到延迟对象，稍后重新扫描 | 刚登陆或行情还没订阅，探针会自动重试 |
-| 行情未连接（内存读数为 0） | ATAS 的 Rithmic 行情没连上 |
+| 行情未连接（内存读数为 0） | ATAS 的行情（Rithmic / dxFeed）没连上 |
 | 内存读数 1 分钟没变化（数值停滞），正在重新查找 | 连接可能已断或对象已失效；期间用日志值 |
 | Rithmic 行情连接已断开，不采用内存读数 | Market Data 断开时不显示实时数 |
 | 探针出错（…） | 括号里是探针日志最后一行；持续出现请反馈日志 |
@@ -215,7 +236,7 @@ python -m pytest -q tests
 
 | 路径 | 说明 |
 |------|------|
-| `src/` | 窗口（`watch`）、采集（`collector`、`logtail`）、解析（`parse`）、探针管理（`live_attach`）、Win32（`winproc`、`winicon`）、诊断（`diag`）、读不到实时延迟的原因（`reasons`）、版本与发行包（`version`）、时钟（`sntp`）、界面状态与滚轮（`uistate`）、节点测速（`nodetest` 测量与评分、`rithmictest` Rithmic 网关测速、`rithmic_nodes` 内置网关地址（生成）、`nodewin` 测速窗口） |
+| `src/` | 窗口（`watch`）、采集（`collector`、`logtail`）、解析（`parse`）、探针管理（`live_attach`）、Win32（`winproc`、`winicon`）、诊断（`diag`）、读不到实时延迟的原因（`reasons`）、版本与发行包（`version`）、时钟（`sntp`）、界面状态与滚轮（`uistate`）、节点测速（`nodetest` 测量与评分、`rithmictest` Rithmic 网关测速、`rithmic_nodes` 内置网关地址（生成）、`dxfeedtest` dxFeed 服务器测速、`dxfeed_nodes` 内置 dxFeed 地址、`nodewin` 测速窗口） |
 | `probe/LiveProbe/` | .NET 8 只读探针（ClrMD） |
 | `tests/` | pytest |
 | `tools/gen_version_info.py` | 由 `VERSION.txt` 生成 exe 版本资源 |

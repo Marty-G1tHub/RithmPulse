@@ -1,5 +1,18 @@
 # Changelog — RithmPulse（原 RithmicWatch）
 
+## 1.0.7.0 — 2026-11-05
+
+加入 dxFeed：延迟检测标出行情源，节点测速新增 dxFeed 服务器延迟。
+
+- 节点测速窗口新增“dxFeed”模式；“全部”依次测 ATAS 节点、Rithmic 网关、dxFeed 服务器，同一张表里分三段
+- dxFeed 地址编进程序：dxLink RT、TTP HTTPS（443，TCP + TLS 握手计时）、TTP FRA 54.93.62.212:6450（只测 TCP），以及 IPF（合约表）、Auth（登录口）两个非行情地址，只显示不推荐
+- TLS 只计时握手（SNI 为域名，不校验证书、不发数据、不订阅、不需要账号）；每个域名解析一次 DNS，有界并发，关窗随时取消
+- 评分：TLS 平均 + 失败% × 20；TCP 通但 TLS 不通为“不推荐”，连不上为“不可用”；6450 为 TCP 平均 + 失败% × 20。推荐评分最低的行情口
+- fake-ip（198.18.0.0/15）、TCP < 2 ms、TCP 远小于 TLS 时提示代理 / TUN 干扰，并给出 dxFeed 直连域名；只测 TCP 的 6450 被代理接住时不参与推荐
+- 主窗口：从 ATAS app 日志的 `Latency manager: <连接器> market data latency` 取出行情源，延迟旁标“dxFeed 延迟” / “Rithmic 延迟”，详情新增“行情源”；最近的延迟来自 dxFeed 时，Rithmic rlog 的 Market Data 断开不再拦住实时读数
+- 详情“上次节点测速”加 dxFeed 一段；只测一部分时其余保留上次结果
+- 原因文案中性化（“行情连接（Rithmic / dxFeed）还没建立”）；兼容名称（互斥体、%TEMP% 文件）不变
+
 ## 1.0.6.0 — 2026-10-31
 
 节点测速界面统一：Rithmic 网关结果改用和 ATAS 节点同一张表、同一套列和字体，修掉杂乱排版、窗口溢出和字体大小不一。

@@ -105,3 +105,18 @@ def test_format_helpers():
     assert parse.format_age(600) == "10 分钟前"
     assert parse.percentile([5, 1, 3, 2, 4], 0.5) == 3
     assert parse.percentile([], 0.5) is None
+
+
+def test_app_latency_keeps_connector_name():  # 1.0.7
+    text = (
+        "2026-11-05 09:00:00 WARN Latency manager: Rithmic market data latency: median 1200 ms, peak 1500 ms\n"
+        "2026-11-05 09:10:00 WARN Latency manager: dxFeed prop Data market data latency: median 1394 ms, peak 1394 ms\n"
+        "2026-11-05 09:11:00 INFO Latency manager: dxFeed prop Data market data latency back to normal: "
+        "median 684 ms, peak was 2129 ms\n"
+    )
+    got = parse.parse_app(text)
+    assert got["median"] == 684 and got["peak"] == 2129 and got["normal"] is True
+    assert got["feed"] == "dxFeed prop Data" and parse.feed_kind(got["feed"]) == "dxFeed"
+    assert parse.feed_kind("Rithmic") == "Rithmic" and parse.feed_kind("") == ""
+    # 旧格式没有连接器名
+    assert parse.parse_app("2026-01-05 09:12:00 WARN market data latency: median 40 ms, peak 80 ms\n")["feed"] == ""

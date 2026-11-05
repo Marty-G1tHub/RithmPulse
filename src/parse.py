@@ -40,6 +40,8 @@ ADDR_RE = re.compile(r"REngineParams::(DmnSrvrAddr|LicSrvrAddr|LocBrokAddr|Logge
 SUB_RE = re.compile(r"subscribe\(\) : in \(([^|]+)\|")
 # 实盘与模拟盘的服务器名都要认（1.0 修复 G6）。
 SERVER_RE = re.compile(r"Server: (Rithmic[^.|\r\n]*)\. ([^.|\r\n]+)", re.IGNORECASE)
+# 1.0.7：ATAS 的延迟行带着连接器名，例如 "Latency manager: dxFeed prop Data market data latency: ..."
+FEED_RE = re.compile(r"Latency manager: (.+?) market data latency")
 LAT_RE = re.compile(
     r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}).*market data latency(?: back to normal)?: "
     r"median (\d+) ms(?:, peak (\d+) ms|, peak was (\d+) ms)"
@@ -158,6 +160,7 @@ class AppState:
         self.peak: int | None = None
         self.normal = False
         self.latency_stamp: datetime | None = None
+        self.feed_name = ""  # 最近一条延迟行的连接器名（1.0.7）；旧格式没有名字时为空
 
     def _too_old(self, stamp: datetime | None) -> bool:
         if self.not_before is None:
@@ -185,6 +188,8 @@ class AppState:
         self.peak = int(peak_text) if peak_text else None
         self.normal = "back to normal" in line
         self.latency_stamp = stamp
+        name = FEED_RE.search(line)
+        self.feed_name = name.group(1).strip() if name else ""
 
     def to_dict(self) -> dict:
         return {
@@ -193,6 +198,7 @@ class AppState:
             "peak": self.peak,
             "normal": self.normal,
             "latency_stamp": self.latency_stamp,
+            "feed": self.feed_name,
         }
 
 
@@ -298,6 +304,16 @@ def overall(plants: dict) -> tuple[str, str]:
     if "LoginComplete" in codes:
         return "登录中", "ink"
     return "连接中", "ink"
+
+
+def feed_kind(name: str) -> str:
+    """连接器名归类：dxFeed / Rithmic / 其他名字原样 / 空。"""
+    low = (name or "").lower()
+    if "dxfeed" in low:
+        return "dxFeed"
+    if "rithmic" in low:
+        return "Rithmic"
+    return (name or "").strip()
 
 
 def market_down(plants: dict) -> bool:

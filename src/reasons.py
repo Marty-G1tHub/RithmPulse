@@ -85,7 +85,7 @@ def explain(
                       "第一次在 ATAS 进程里找延迟对象，通常几秒到一分钟。扫描期间显示 app 日志里的延迟。")
     if state == "not_found":
         return Reason("not_found", "内存里还没找到延迟对象，稍后重新扫描",
-                      "探针在 ATAS 内存里没找到可用的延迟对象（可能 Rithmic 连接还没建立，或对象刚被移动），每分钟重新扫描一次。")
+                      "探针在 ATAS 内存里没找到可用的延迟对象（可能行情连接（Rithmic / dxFeed）还没建立，或对象刚被移动），每分钟重新扫描一次。")
     if state == "zero":
         return Reason("zero", "行情未连接（内存读数为 0）",
                       "找到了延迟对象，但读数是 0，说明 ATAS 的行情连接还没收到数据。连上行情后自动切到实时数。")

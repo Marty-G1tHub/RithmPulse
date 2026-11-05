@@ -278,6 +278,16 @@ def _fake_gateways():
     ], rithmictest
 
 
+DX_DNS = {"get-prod-dxlink-rt.dxfeed.com": "198.51.100.1", "get-prod-ipf.dxfeed.com": "198.51.100.2",
+          "authdxfeed.volumetricatrading.com": "198.51.100.3", "trading-dxfeed.thetradingpit.com": "198.51.100.4"}
+DX_TLS = {"198.51.100.1": (200.0, 500.0, ""), "198.51.100.2": (150.0, 400.0, ""),
+          "198.51.100.3": (None, None, "超时"), "198.51.100.4": (180.0, None, "TLS 被对端重置")}
+
+
+def _fake_tls(ip, port, server_name):
+    return DX_TLS.get(ip, (None, None, "超时"))
+
+
 def _node_tools(slow=None, saved=None, mode="atas", gateways=None, dns=None):
     import nodetest
 
@@ -285,7 +295,7 @@ def _node_tools(slow=None, saved=None, mode="atas", gateways=None, dns=None):
              "135.181.115.236": (None, None), "203.0.113.1": (None, 40.0), "203.0.113.2": (None, 25.0),
              "203.0.113.3": (None, 100.0)}
     dns = dns if dns is not None else {"ritpz90001.rithmic.com": "203.0.113.1", "ritpz90002.rithmic.com": "203.0.113.2",
-                                       "ritpz01004.01.rithmic.com": "203.0.113.3"}
+                                       "ritpz01004.01.rithmic.com": "203.0.113.3", **DX_DNS}
 
     class Pinger:
         def ping(self, ip, timeout_ms):
@@ -313,7 +323,8 @@ def _node_tools(slow=None, saved=None, mode="atas", gateways=None, dns=None):
         "connect": connect,
         "resolver": resolver,
         "gap": 0,
-        "save": ((lambda a, r: saved.append((a, r))) if saved is not None else nodetest.save_last),
+        "save": ((lambda *parts: saved.append(parts)) if saved is not None else nodetest.save_last),
+        "tls": _fake_tls,
         "mode": mode,
         "gateways": gateways if gateways is not None else _fake_gateways()[0],
         "workers": 4,
@@ -411,8 +422,18 @@ def test_nodetest_all_mode_runs_atas_then_rithmic_gateways(app):
     assert "推荐节点：R2（65.21.32.251）" in best and "推荐 Rithmic 网关：Beta（ritpz90002.rithmic.com:63100）" in best
     assert "DNS 解析失败：ritpz90009.rithmic.com" in win.notes.cget("text")
     assert len(saved) == 1 and saved[0][0] is win.report and saved[0][1] is win.rreport
+    # 1.0.7：全部模式第三段是 dxFeed 服务器，推荐最快的行情口；IPF / Auth 不参与推荐
+    assert "dxFeed 服务器" in names and saved[0][2] is win.dreport
+    dx_start = names.index("dxFeed 服务器")
+    dx_rows = [r for r in rows[dx_start + 1:] if r[0] and r[0] != "节点"]
+    assert dx_rows[0][0] == "dxLink RT" and dx_rows[0][6] == "TLS 500 ms" and dx_rows[0][8].startswith("推荐")
+    ttp = next(r for r in dx_rows if r[0] == "TTP HTTPS")
+    assert ttp[7] == "不推荐" and "TLS 被对端重置" in ttp[8]
+    assert "推荐 dxFeed 行情口：dxLink RT（get-prod-dxlink-rt.dxfeed.com:443）" in best
+    assert "dxFeed：get-prod-dxlink-rt.dxfeed.com:443 TLS 握手平均 500 ms" in win.reason.cget("text")
+    assert "Auth 连不上" in win.notes.cget("text")
     body = app.page_body.get("1.0", "end")
-    assert "推荐 R2（65.21.32.251）" in body and "Rithmic 推荐网关 Beta" in body
+    assert "推荐 R2（65.21.32.251）" in body and "Rithmic 推荐网关 Beta" in body and "dxFeed 推荐 dxLink RT" in body
     assert str(win.mode_buttons[0].cget("state")) == "normal"
     # 只测 Rithmic：表格收起，ATAS 的上次结果保留
     win.mode.set("rithmic")
@@ -424,7 +445,7 @@ def test_nodetest_all_mode_runs_atas_then_rithmic_gateways(app):
     assert win.report is None and win.rreport is not None
     assert saved[1][0] is None
     data = nodetest.merge_last(nodetest.merge_last(None, *saved[0]), *saved[1])
-    assert data["best"] == "R2" and data["rithmic"]["best"] == "Beta"
+    assert data["best"] == "R2" and data["rithmic"]["best"] == "Beta" and data["dxfeed"]["best"] == "dxLink RT"
     win.close()
 
 
@@ -446,3 +467,39 @@ def test_nodetest_rithmic_fake_ip_is_flagged(app):
     notes = win.notes.cget("text")
     assert "结果可能被代理/TUN 干扰" in notes and "198.18.0.0/15" in notes and "*.rithmic.com" in notes
     win.close()
+
+
+def test_nodetest_dxfeed_mode_only_tests_dxfeed(app):
+    """1.0.7：只测 dxFeed 时不测 ATAS 节点和 Rithmic 网关，结果单独保存。"""
+    saved = []
+    app.nodetest_tools = _node_tools(saved=saved, mode="dxfeed")
+    app.open_nodetest()
+    win = app.nodewin
+    assert _wait(app, lambda: _done(win))
+    assert win.report is None and win.rreport is None and win.dreport is not None
+    rows = win.table_text()
+    names = [r[0] for r in rows]
+    assert "ATAS 节点" not in names and "Rithmic 网关" not in names
+    assert rows[0][6] == "TCP/TLS" and rows[1][0] == "dxLink RT"
+    assert win.best.cget("text") == "推荐 dxFeed 行情口：dxLink RT（get-prod-dxlink-rt.dxfeed.com:443）"
+    assert len(saved) == 1 and saved[0][0] is None and saved[0][1] is None and saved[0][2] is win.dreport
+    win.close()
+
+
+def test_latency_feed_shown_next_to_latency(app):
+    """1.0.7：延迟旁和详情里标出行情源；没有带名字的延迟记录时显示未知。"""
+    import watch
+
+    snap = watch.blank_snapshot()
+    snap.update(median=684, latency_source="log", latency_feed="dxFeed prop Data", latency_feed_kind="dxFeed",
+                latency_at="09:11:00", latency_age=30.0, normal=True)
+    app.snap = snap
+    app._paint()
+    assert app.lat_caption.cget("text") == "dxFeed 延迟"
+    body = app.page_body.get("1.0", "end")
+    assert "行情源" in body and "dxFeed（dxFeed prop Data）" in body
+    assert "没有 Rithmic 日志（行情源 dxFeed）" in app.foot.cget("text")
+    app.snap = watch.blank_snapshot()
+    app._paint()
+    assert app.lat_caption.cget("text") == "延迟"
+    assert "未知（app 日志里还没有带名字的延迟记录）" in app.page_body.get("1.0", "end")

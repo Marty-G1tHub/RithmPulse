@@ -164,7 +164,7 @@ class AppWatcher:
             state = self._states[path]
             for line in lines:
                 state.feed(line)
-        merged = {"region": "", "median": None, "peak": None, "normal": False, "latency_stamp": None}
+        merged = {"region": "", "median": None, "peak": None, "normal": False, "latency_stamp": None, "feed": ""}
         for path in files:  # 文件名按日期升序，后面的覆盖前面的
             got = self._states[path].to_dict()
             if got["region"]:
@@ -172,7 +172,7 @@ class AppWatcher:
             if got["latency_stamp"] is not None and (
                 merged["latency_stamp"] is None or got["latency_stamp"] >= merged["latency_stamp"]
             ):
-                for key in ("median", "peak", "normal", "latency_stamp"):
+                for key in ("median", "peak", "normal", "latency_stamp", "feed"):
                     merged[key] = got[key]
         return merged
 
@@ -268,7 +268,12 @@ class Collector:
         snap["region"] = app["region"]
         snap["peak"] = None
         snap["normal"] = False
-        use_live = bool(live and live["ok"]) and not parse.market_down(plants)
+        feed = app.get("feed") or ""
+        snap["latency_feed"] = feed
+        snap["latency_feed_kind"] = parse.feed_kind(feed)
+        # 1.0.7：最近的延迟行来自 dxFeed 时，Rithmic rlog 里的 Market Data 断开与这路行情无关，不拦实时读数
+        down = parse.market_down(plants) and snap["latency_feed_kind"] != "dxFeed"
+        use_live = bool(live and live["ok"]) and not down
         if use_live:
             snap["median"] = live["market"]
             snap["orders"] = live["orders"] if live["orders"] and live["orders"] > 0 else None
@@ -290,11 +295,11 @@ class Collector:
         snap["stats"] = self.live.stats()
         probe_state = live["state"] if live and live["alive"] else ""
         note = PROBE_STATE_NOTE.get(probe_state, "")
-        if live and live["ok"] and parse.market_down(plants):
+        if live and live["ok"] and down:
             note = "行情连接已断开，不采用内存读数"
         snap["probe_state"] = probe_state
         snap["probe_state_sec"] = int(live["state_sec"]) if probe_state else None
-        snap["live_market_down"] = bool(live and live["ok"] and parse.market_down(plants))
+        snap["live_market_down"] = bool(live and live["ok"] and down)
         snap["probe_note"] = note
         start = self.rlog.session_start
         snap["latency_started"] = start.strftime(parse.STAMP_FMT) if start else ""

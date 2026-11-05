@@ -130,3 +130,20 @@ def test_rolling_stats(tree):  # P6
     clock.t += 400
     write_live(tree.live, 5, seq=99)
     assert col.poll()["stats"] is None  # 旧样本滑出 5 分钟窗口
+
+
+def test_dxfeed_feed_from_app_log_and_market_down_gate(tree):
+    """1.0.7：延迟行带 dxFeed 连接器名时，旧的 Rithmic Market Data 断开不拦实时读数。"""
+    text = login_block() + alert("MarketData", "ConnectionClosed", stamp="2026-01-05 10:00:00")
+    (tree.rlog / "rlogs_20260105090000.000").write_text(text)
+    (tree.app / "app_20260105.log").write_text(
+        "2026-01-05 10:05:00 WARN Latency manager: dxFeed prop Data market data latency: median 1394 ms, peak 1394 ms\n"
+    )
+    col = make(tree)
+    snap = col.poll()
+    assert snap["latency_feed"] == "dxFeed prop Data" and snap["latency_feed_kind"] == "dxFeed"
+    assert snap["latency_source"] == "log" and snap["median"] == 1394
+    write_live(tree.live, 120, seq=1)
+    snap = col.poll()
+    assert snap["latency_source"] == "live" and snap["median"] == 120
+    assert not snap["live_market_down"] and "行情连接已断开" not in snap["probe_note"]
