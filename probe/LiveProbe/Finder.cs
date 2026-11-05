@@ -219,8 +219,7 @@ internal static class Finder
     }
 
     static string Sanitize(string s) =>
-        s.Replace('	', ' ').Replace('', ' ').Replace('
-', ' ').Trim();
+        s.Replace('\t', ' ').Replace('\r', ' ').Replace('\n', ' ').Trim();
 
     /// <summary>
     /// 在 Adapter 及其一跳引用上找名字像 Last / Peak / Median 的数值字段。
