@@ -502,4 +502,24 @@ def test_latency_feed_shown_next_to_latency(app):
     app.snap = watch.blank_snapshot()
     app._paint()
     assert app.lat_caption.cget("text") == "延迟"
-    assert "未知（app 日志里还没有带名字的延迟记录）" in app.page_body.get("1.0", "end")
+    assert "未知（还没有带名字的延迟记录）" in app.page_body.get("1.0", "end")
+
+
+def test_live_last_peak_shown(app):
+    """1.0.8：实时延迟有 last/peak 时主区与详情都展示。"""
+    import watch
+
+    snap = watch.blank_snapshot()
+    snap.update(
+        median=684, last=95, peak=210, latency_source="live",
+        latency_feed="dxFeed prop Data", latency_feed_kind="dxFeed", latency_at="09:11:00",
+    )
+    app.snap = snap
+    app._paint()
+    assert app.lat_caption.cget("text") == "dxFeed 延迟"
+    assert "684 ms" in app.lat_value.cget("text")
+    assert "最后一笔 95 ms" in app.lat_value.cget("text")
+    assert "峰值 210 ms" in app.lat_value.cget("text")
+    body = app.page_body.get("1.0", "end")
+    assert "最后一笔" in body and "95 ms" in body
+    assert "峰值" in body and "210 ms" in body

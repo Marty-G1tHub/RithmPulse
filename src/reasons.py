@@ -97,8 +97,8 @@ def explain(
         return Reason("error", f"探针出错（{err}）" if err else "探针出错",
                       f"探针运行出错：{last_log or '未知错误'}。完整记录见 %TEMP%\\{PROBE_LOG_NAME}。")
     if snap.get("live_market_down"):
-        return Reason("market_down", "Rithmic 行情连接已断开，不采用内存读数",
-                      "rlog 显示 Market Data 连接已断开，内存里的旧读数不可信，所以不显示实时数。")
+        return Reason("market_down", "行情连接已断开，不采用内存读数",
+                      "Rithmic rlog 显示 Market Data 连接已断开，且当前行情源不是 dxFeed，内存里的旧读数不可信，所以不显示实时数。")
 
     # 3. 探针没活着：看监视器这边启动它时出了什么事
     if kind == "runtime":

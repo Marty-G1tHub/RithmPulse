@@ -1,5 +1,14 @@
 # Changelog — RithmPulse（原 RithmicWatch）
 
+## 1.0.8.0 — 2026-11-05
+
+功能：dxFeed 行情延迟检测增强（读 ATAS 内存，不独立订阅）。撤回 README 研究长文。
+
+- **撤回**：去掉 README「dxFeed 实时延迟怎么读」长文（原 e9087cf）；CHANGELOG 1.0.7 对应文档条目删除。短产品说明保留在「dxFeed 行情延迟」
+- **LiveProbe**：扫描时尽量认出 `ConnectorLatencyAdapter` 对应的连接器名（字段名 / 相邻字符串，含 dxFeed / DxFeed / prop Data 等）；能区分时优先带名字的 slot。live 行在兼容旧 6 列前提下末尾追加 `feed` / `last` / `peak`（读不到留空，不猜）。若能从 Manager/Counter 稳妥读到 Median 且 Adapter 的 market 为 0，用 Median 充实。缓存格式升为 v4（带 feed/last/peak）。不连生产 dxFeed、不订 NTP（沿用 ATAS 已对时后的数）
+- **主窗口**：识别为 dxFeed 时延迟区展示中位数；有 last 显示「最后一笔」，有 peak 显示峰值。详情「行情源」继续用连接器全名；实时探针带名时优先于 app 日志。底栏 / reasons 文案按 feed 类型中性化（不再写死只适用于 Rithmic）
+- **保留**：1.0.7 的 dxFeed 服务器测速、统一表格、互斥体与 `%TEMP%` 兼容名
+
 ## 1.0.7.0 — 2026-11-05
 
 加入 dxFeed：延迟检测标出行情源，节点测速新增 dxFeed 服务器延迟。
@@ -12,7 +21,6 @@
 - 主窗口：从 ATAS app 日志的 `Latency manager: <连接器> market data latency` 取出行情源，延迟旁标“dxFeed 延迟” / “Rithmic 延迟”，详情新增“行情源”；最近的延迟来自 dxFeed 时，Rithmic rlog 的 Market Data 断开不再拦住实时读数
 - 详情“上次节点测速”加 dxFeed 一段；只测一部分时其余保留上次结果
 - 原因文案中性化（“行情连接（Rithmic / dxFeed）还没建立”）；兼容名称（互斥体、%TEMP% 文件）不变
-- 文档：README 加入「dxFeed 实时延迟怎么读」（单笔公式、桶中位数、界面档位、排查与程序集；说明 LiveProbe 读的是 ATAS 内存，不独立订阅）
 
 ## 1.0.6.0 — 2026-10-31
 

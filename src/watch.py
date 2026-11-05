@@ -66,6 +66,7 @@ def blank_snapshot() -> dict:
         "latency_stale": False,
         "latency_feed": "",
         "latency_feed_kind": "",
+        "last": None,
         "stats": None,
         "probe_state": "",
         "probe_note": "",
@@ -78,10 +79,10 @@ def blank_snapshot() -> dict:
 
 
 def feed_text(snap: dict) -> str:
-    """行情源：dxFeed / Rithmic / 未知。只来自 app 日志，ATAS 只在延迟异常或恢复时才写这一行。"""
+    """行情源：dxFeed / Rithmic / 未知。优先实时探针认出的连接器名，否则 app 日志 Latency manager 行。"""
     name = snap.get("latency_feed") or ""
     if not name:
-        return "未知（app 日志里还没有带名字的延迟记录）"
+        return "未知（还没有带名字的延迟记录）"
     kind = snap.get("latency_feed_kind") or ""
     label = kind if kind and kind.lower() != name.lower() else name
     return f"{label}（{name}）" if label != name else name
@@ -411,7 +412,7 @@ class WatchApp:
         self.sub.configure(text=region)
         src = snap.get("latency_source") or ""
         kind = snap.get("latency_feed_kind") or ""
-        # 1.0.7：延迟旁标出行情源（dxFeed / Rithmic），名字来自 ATAS app 日志的 Latency manager 行
+        # 1.0.7/1.0.8：延迟旁标出行情源（dxFeed / Rithmic）；名字优先实时探针，否则 app 日志
         self.lat_caption.configure(text=f"{kind} 延迟" if kind in ("dxFeed", "Rithmic") else "延迟")
         if src == "live":
             self.chip.configure(text="实时延迟", bg=ACCENT_SOFT, fg=ACCENT)
@@ -431,7 +432,15 @@ class WatchApp:
                 text = f"{snap['median']} ms · {age}"
             self.lat_value.configure(text=text, fg=MUTED if snap.get("latency_stale") or snap.get("normal") else INK)
         else:
-            self.lat_value.configure(text=f"{snap['median']} ms", fg=INK)
+            # 1.0.8：有最后一笔 / 峰值时一并显示（读不到就不写）
+            bits = [f"{snap['median']} ms"]
+            last = snap.get("last")
+            peak = snap.get("peak")
+            if isinstance(last, int) and last > 0:
+                bits.append(f"最后一笔 {last} ms")
+            if isinstance(peak, int) and peak > 0:
+                bits.append(f"峰值 {peak} ms")
+            self.lat_value.configure(text=" · ".join(bits), fg=INK)
         self._tick_login()
         # 连接状态没变就不要整表重画。延迟数字每秒都在变，那是工具栏上的另一个数。
         if self._list_token() != self._list_drawn:
@@ -527,9 +536,14 @@ class WatchApp:
         stats_text = f"p50 {stats['p50']} · p95 {stats['p95']} · 最大 {stats['max']} ms" if stats else "—"
         offset = self.snap.get("clock_offset_ms")
         offset_text = f"{offset:+d} ms" if isinstance(offset, int) else "—"
+        last = self.snap.get("last")
+        peak_text = f"{peak} ms" if peak is not None else "—"
+        last_text = f"{last} ms" if isinstance(last, int) and last > 0 else "—"
+        # 1.0.8：实时也显示探针读到的峰值；读不到仍是 —
         lines = [
             ("行情延迟", f"{lat} ms" if lat is not None else "—"),
-            ("峰值", f"{peak} ms" if peak is not None and src != "live" else "—"),
+            ("最后一笔", last_text),
+            ("峰值", peak_text),
             ("采样", at),
             ("近 5 分钟（实时）", stats_text),
             ("本机时钟偏移", offset_text),

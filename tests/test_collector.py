@@ -19,8 +19,12 @@ def make(tree, clock=None, now=None):
     return Collector(tree.rlog, tree.app, tree.live, clock=clock or Clock(), now=now or datetime.now)
 
 
-def write_live(path, market, state="ok", seq=1, age=0, orders=""):
-    path.write_text(f"2026-01-05 12:00:00.000\t{market}\t{orders}\t{state}\t{seq}\t{age}\n")
+def write_live(path, market, state="ok", seq=1, age=0, orders="", feed="", last="", peak=""):
+    # 1.0.8：可选追加 feed/last/peak；缺省仍写 6 列，兼容旧解析
+    base = f"2026-01-05 12:00:00.000\t{market}\t{orders}\t{state}\t{seq}\t{age}"
+    if feed or last or peak:
+        base += f"\t{feed}\t{last}\t{peak}"
+    path.write_text(base + "\n")
 
 
 def test_empty_tree(tree):
@@ -147,3 +151,17 @@ def test_dxfeed_feed_from_app_log_and_market_down_gate(tree):
     snap = col.poll()
     assert snap["latency_source"] == "live" and snap["median"] == 120
     assert not snap["live_market_down"] and "行情连接已断开" not in snap["probe_note"]
+
+
+def test_live_feed_overrides_app_log_and_carries_last_peak(tree):
+    """1.0.8：live 行带 feed/last/peak 时优先用探针名，并填入快照。"""
+    (tree.rlog / "rlogs_20260105090000.000").write_text(login_block())
+    (tree.app / "app_20260105.log").write_text(
+        "2026-01-05 10:05:00 WARN Latency manager: Rithmic Paper Trading market data latency: median 200 ms, peak 400 ms\n"
+    )
+    col = make(tree)
+    write_live(tree.live, 120, seq=1, feed="dxFeed prop Data", last="95", peak="210")
+    snap = col.poll()
+    assert snap["latency_source"] == "live" and snap["median"] == 120
+    assert snap["latency_feed"] == "dxFeed prop Data" and snap["latency_feed_kind"] == "dxFeed"
+    assert snap["last"] == 95 and snap["peak"] == 210

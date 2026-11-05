@@ -49,144 +49,17 @@
 1. **实时**：ATAS 在运行时，内置的 LiveProbe 只读附着 ATAS 进程，找到 `ConnectorLatencyAdapter`，之后每秒读一次行情延迟。数值 60 秒没变化视为停滞，不再当实时数使用
 2. **日志**：ATAS 只在延迟异常或恢复时往 app 日志写一行。没有实时数时显示最近一条，并标出是多久之前的
 
-**行情源**：ATAS 写延迟日志时带着连接器名，例如 `Latency manager: dxFeed prop Data market data latency: median 1394 ms, peak 1394 ms`。程序从最近一条延迟记录里取出这个名字，在延迟旁标“dxFeed 延迟” / “Rithmic 延迟”，详情“行情源”写全名；还没有带名字的记录时显示“未知”。实时探针读的是 ATAS 当前行情连接的延迟，本身不带连接器名，所以行情源只来自 app 日志（ATAS 只在延迟异常或恢复时写这一行）。最近的延迟记录来自 dxFeed 时，Rithmic rlog 里 Market Data 的断开不再拦住实时读数。
+**行情源**：延迟旁标“dxFeed 延迟” / “Rithmic 延迟”，详情“行情源”写连接器全名。优先用 LiveProbe 从 ATAS 内存认出的连接器名；认不出时回退到 app 日志 `Latency manager: …` 行（ATAS 只在延迟异常或恢复时写）。还没有带名字的记录时显示“未知”。最近的延迟来自 dxFeed 时，Rithmic rlog 里 Market Data 的断开不再拦住实时读数。
 
 行情延迟的含义大致是「本机收到时间 − 服务器时间戳」，所以本机时钟偏多少，读数就偏多少。详情页显示的「本机时钟偏移」用来判断这一点。
 
-## dxFeed 实时延迟怎么读
+## dxFeed 行情延迟
 
-对照的是本机 `C:\Program Files (x86)\ATAS X` 这一套安装里的行情管线，加上 2026-11-05 的平台日志。没有在线上抓 dxFeed 的包，也没有改 ATAS。RithmPulse 本身也不订阅 dxFeed：实时数来自 LiveProbe 只读 ATAS 内存，日志数来自 app 日志。
+用 ATAS 的 dxFeed 连接时，本程序和 Rithmic 一样只读、不订阅：
 
-ATAS 打出来的那一行：
-
-```text
-Latency manager: dxFeed prop Data market data latency: median 1394 ms, peak 1394 ms
-Latency manager: dxFeed prop Data market data latency back to normal: median 684 ms, peak was 2129 ms
-```
-
-`dxFeed prop Data` 是 TheTradingPit dxFeed 行情端的日志名。数字是下面这套算法的中位数，单位毫秒。本程序从最近一条这样的行里取出连接器名，标成“dxFeed 延迟”。
-
-### 单笔延迟
-
-时钟完成对时之后，每一笔合格事件：
-
-```text
-delay = UtcNow + TimeDifference - eventUtc - FeedDelay
-```
-
-- `UtcNow` 是处理这条事件时的机器 UTC。队列里排队的时间算在延迟里。
-- `TimeDifference` 是对时偏移，加在本机 UTC 上。本机 NTP 端点是 `sntp.atas.net:123`。对时还没完成时，这一笔不进统计。
-- `eventUtc` 是交易所事件时间，转成 UTC。
-- `FeedDelay` 是数据源自带的固定延迟。实时源是 0。`Delayed15M` 是 15 分钟，先减掉，避免中位数停在 15 分钟附近。
-- `delay < 0` 的样本不进中位数。这种样本最多每 60 秒打一行 `time / event / diff / delay`。
-
-### 哪一种 dxFeed 事件
-
-进中位数的是成交，盘口时间也进同一个计数器。
-
-成交路径：
-
-1. `TimeAndSale.Time`，Unix 毫秒。
-2. `FromUnixTimestampMs` 转成时间。
-3. 交易所若标了把成交时间当本地时间，再 `ToUtcTime`。
-4. 调用行情连接器的 `ProcessTick`，再进 `ConnectorLatencyManager.ProcessTrade`。
-5. 事件时间比上一笔还旧，则丢掉。
-
-盘口路径走到 `ProcessMarketDepths`，时间换算相同，最后进同一个统计器。离现在 5 秒以内的盘口直接采样；更旧的盘口同样要求时间不倒退。
-
-买卖报价的 `BidTime` / `AskTime` 只记下「最后收到行情」的本机 UTC，用来算数据断更（界面上的 DU）。报价不进这个中位数。
-
-订单来回时间是另一个计数器，用本机 `DateTime.Now` 减订单时间。日志里的 market data latency 不是订单延迟。
-
-K 线时间不进这个中位数。历史回补若没走 `ProcessTick`，也不进。TheTradingPit dxFeed 对 ES、NQ、GC 打过 `Recovery not supported`，当时的中位数来自实时成交和盘口。
-
-### 中位数怎么来
-
-统计器按 `(10 秒, 10 个样本)` 创建，并打开清除旧样本。
-
-- 样本长度 10 秒。桶的起点按 UTC 对齐到 10 秒边界。
-- 样本数 10。队列里最多留 10 个桶。
-- 采样周期 = 10 秒 / 10 = 1 秒。这个周期用来驱动清理计时器。
-- 同一只桶里的多笔延迟做整数平均：`sum(delayMs) / count`。
-- 桶上同时留着累计和、笔数、这个整数平均。
-- 对外的 `Median` 由这些桶的值调用 `CalcMedian` 得到，再 `TimeSpan.FromMilliseconds`。日志里的毫秒和单笔延迟是同一量级，取的是每桶平均值，不是累计和。
-- 偶数个桶时中位数的取法在 `CalcMedian` 里。对照探针可以先排序取中间，再用下面的日志行对齐一次。
-
-所以界面和日志上的一个数，是最近最多 10 个桶的中位数。桶宽 10 秒，整段大约 100 秒。它比「最近一笔成交的延迟」稳，也会慢半拍。
-
-### 日志和界面各看哪条线
-
-日志阈值是统计器里的固定 1 秒，和设置里的 500 / 2000 毫秒不是同一条线。
-
-- 中位数 ≥ 1000 ms：写 WARN，带上当前中位数，以及这次告警期间中位数到过的最大值。持续偏高时每 10 秒再写一次。
-- 中位数掉回 1000 ms 以下：写一行 back to normal，然后峰值清零。
-- 2026-11-05 01:00:06 的 1394 ms 因此出现；6 秒后中位数 684 ms，告警结束。峰值 2129 ms 是这段里中位数本身到过的高点。
-
-界面在「常规设置 → 数据延迟」。
-
-- 警告数据延迟 500 ms，关键数据延迟 2000 ms。
-- 0 到 500 ms 为良好，500 到 2000 ms 为警告，2000 ms 及以上为关键。
-- 显示级别是「关键的」时，只有关键档才画在连接状态上。1394 ms 处于警告档，所以图上不亮，日志里已经有数。
-- 显示级别改成「警告」后，中位数达到 500 ms 就显示「市场数据延迟 (MD)」。通知级别是「无」时不弹窗。
-
-### 和本程序的关系 · 对照探针建议
-
-**RithmPulse 的 LiveProbe** 只读附着 ATAS 进程，找到 `ConnectorLatencyAdapter`，每秒读一次界面用的那套延迟数。它不独立订阅 dxFeed，也不自己算桶中位数；读到的就是 ATAS 已经算好的值。行情源名字来自 app 日志里的 `Latency manager: …` 行，不是探针自己认的。
-
-若要做**对照 / 研究用的独立订阅**（不是本程序的做法），建议在回调入口立刻取本机 UTC，不要等业务处理完再取时间：
-
-```text
-feedDelay = 实时账户 ? 0 : 15 分钟
-on TimeAndSale:
-    eventUtc = Unix 毫秒转 UTC
-    若该交易所要求再转 UTC，先转
-    若 eventUtc 早于上一笔合格时间，丢掉
-    若对时未完成，丢掉
-    delay = UtcNow + ntpOffset - eventUtc - feedDelay
-    若 delay < 0，只记调试，不进桶
-    否则按 eventUtc 落入的 10 秒桶累加
-
-每秒看一次队列，丢掉超过 10 个的旧桶
-publishedMs = 各桶 (sum / count) 的中位数
-```
-
-对照探针同时打两列，方便和 ATAS（以及本程序读到的数）对齐：
-
-| 列 | 含义 |
-|------|------|
-| 最后一笔 | 当前 `delay` |
-| ATAS 中位数 | 上面的桶中位数 |
-| 10 秒逐笔中位数 | 最近 10 秒每笔延迟的中位数，用来看桶平均把尖峰抹平了多少 |
-
-对时用同一台机器上的 NTP。偏移要用「真实 UTC 减本机 UTC」，和 ATAS 一样加到 `UtcNow` 上。
-
-实时账户不要减 15 分钟。15 分钟延迟行情必须减，否则数字会停在 90 万毫秒附近。
-
-盘口事件若带交易所时间，和成交加进同一组桶。报价时间不要加进去。
-
-### 和 ATAS 对不齐时
-
-先看这几项：
-
-1. 对时是否已完成。未完成时 ATAS 的中位数是空的。
-2. 是否把负延迟算进去了。ATAS 不算。
-3. 是否把报价时间算进去了。ATAS 不算。
-4. 对照探针若只订成交，盘口安静、成交也稀时，会和 ATAS 差一截。
-5. 差整小时：交易所的 `ConvertTradeTimeToLocal` 为真，ATAS 多做了一次 `ToUtcTime`。
-6. 对照探针在套接字读到的瞬间打点，ATAS 在连接器处理函数里打点。ATAS 的数包含它自己的排队；本程序读的就是这份带排队的数。
-7. 日志安静只说明中位数低于 1 秒。中位数仍在算。
-
-### 代码位置
-
-都在 ATAS 安装目录里，只读即可。
-
-| 程序集 | 类型 | 作用 |
-|------|------|------|
-| `OFT.DxFeed.dll` | `DxFeedConnector` | 成交、报价、盘口进入连接器 |
-| `ATAS.DataFeedsCore.dll` | `ConnectorLatencyManager` | 单笔公式、1 秒日志线、10 秒重复告警 |
-| `ATAS.DataFeedsCore.dll` | `MarketDataDelayPeriods` | `Realtime = 0`，`Delayed15M = 1` |
-| `Utils.Common.dll` | `TimeStatisticsCounter` | 10 秒 × 10 桶，`CalcMedian` |
-| `OFT.Platform.Core.dll` | `ConnectorLatencyAdapter` | 500 / 2000 毫秒和显示级别；本程序 LiveProbe 读的就是它 |
+- **实时**：LiveProbe 附着 ATAS，读 `ConnectorLatencyAdapter`（界面同一套数）。能认出连接器名时标成“dxFeed 延迟”，并尽量带上最后一笔 / 峰值（读不到就空着，不猜）
+- **日志**：ATAS 只在延迟异常或恢复时写 `Latency manager: dxFeed … market data latency`；没有实时数时显示最近一条，详情“行情源”写连接器全名
+- **服务器测速**：节点测速里的“dxFeed”模式测的是到行情口的 TCP/TLS 握手时间，不是订阅延迟，见下方
 
 ## 节点测速
 

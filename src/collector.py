@@ -268,7 +268,9 @@ class Collector:
         snap["region"] = app["region"]
         snap["peak"] = None
         snap["normal"] = False
-        feed = app.get("feed") or ""
+        # 1.0.8：实时行若带连接器名，优先用它；否则仍用 app 日志里的 Latency manager 名
+        live_feed = (live or {}).get("feed") or ""
+        feed = live_feed or app.get("feed") or ""
         snap["latency_feed"] = feed
         snap["latency_feed_kind"] = parse.feed_kind(feed)
         # 1.0.7：最近的延迟行来自 dxFeed 时，Rithmic rlog 里的 Market Data 断开与这路行情无关，不拦实时读数
@@ -281,10 +283,15 @@ class Collector:
             snap["latency_source"] = "live"
             snap["latency_age"] = None
             snap["latency_stale"] = False
+            # 1.0.8：探针读到的 last / peak（读不到保持 None，不猜）
+            snap["last"] = live.get("last")
+            if live.get("peak") is not None:
+                snap["peak"] = live["peak"]
         else:
             snap["median"] = app["median"]
             snap["orders"] = None
             snap["peak"] = app["peak"]
+            snap["last"] = None
             snap["normal"] = app["normal"]
             stamp = app["latency_stamp"]
             snap["latency_at"] = stamp.strftime("%H:%M:%S") if stamp else ""

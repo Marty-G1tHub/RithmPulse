@@ -9,22 +9,23 @@ using System.Text;
 /// 代际压缩把对象搬走时，先重读上次命中的那一段。那段里没有，才隔 60 秒整堆再找。
 ///
 /// 1.0：
-/// - 每秒写一行 stamp\tmarket\torders\tstate\tseq\tchanged_age_ms，先写临时文件再改名（G1）。
+/// - 每秒写一行 stamp\tmarket\torders\tstate\tseq\tchanged_age_ms[\tfeed\tlast\tpeak]，先写临时文件再改名（G1）。
+///   1.0.8 末尾追加连接器名和 last/peak（读不到留空）；旧监视器只看前 6 列。
 /// - 多个候选对象时选“最近一次数值有变化”的那个，而不是最大的；一分钟不变标 stale，
-///   并跳过这些旧对象重新找一次（S2）。
+///   并跳过这些旧对象重新找一次（S2）。并列时优先带连接器名的 slot。
 /// - --parent PID：监视器退出，探针跟着退出（G9）。--pid 指定的进程退出，探针也退出（G15）。
 /// - OpenProcess 失败记录错误码并退避，权限不足写 access_denied（G10）。
 /// - 所有间隔都用 Environment.TickCount64，不受系统改时间影响（P4）。
 ///
 /// 1.0.3：ATAS 版本对不上（没有 CLR、找不到类型、延迟字段认不出）时写 incompatible，
-/// 不再和“暂时没找到对象”的 not_found 混在一起。行格式不变，仍是 6 个字段。
+/// 不再和“暂时没找到对象”的 not_found 混在一起。
 /// </summary>
 internal static class Program
 {
     // 以下文件名和互斥体是与 Python 端、已安装旧版 RithmicWatch 共用的兼容名，不随 RithmPulse 更名。
     const string LiveName = "ATASX-rithmic-live.txt";
     const string CacheName = "ATASX-rithmic-slot.txt";
-    const string CacheVersion = "v3";
+    const string CacheVersion = "v4";  // 1.0.8：slot 带 feed / last / peak
     const string MutexName = @"Local\RithmicWatchLiveProbe";
     const uint ProcessRights = 0x0010 | 0x0400;
     const uint Synchronize = 0x00100000;
@@ -244,12 +245,18 @@ internal static class Program
         double bestMarket = double.NaN;
         double bestOrders = 0;
         long bestChanged = long.MinValue;
+        string bestFeed = "";
+        int? bestLast = null;
+        int? bestPeak = null;
         foreach (var slot in slots)
         {
             if (!ReadSlot(handle, slot, out double market, out double orders))
                 continue;
             if (double.IsNaN(market) || market < 0 || market > 3_600_000)
                 continue;
+            // Adapter 的 market double 仍是主值；只有它是 0 且 ClrMD 读到明确 Median 时才用 Median 充实
+            if (market <= 0 && slot.Median is int med && med > 0 && med < 3_600_000)
+                market = med;
             long changed = now;
             if (tracker != null)
             {
@@ -257,11 +264,16 @@ internal static class Program
                     changed = seen.Market == market && seen.Orders == orders ? seen.ChangedAt : now;
                 tracker[slot.Obj] = new Seen(market, orders, changed);
             }
-            if (!matched || changed > bestChanged || (changed == bestChanged && market > bestMarket))
+            bool better = !matched || changed > bestChanged
+                || (changed == bestChanged && Prefer(slot, bestFeed, market, bestMarket));
+            if (better)
             {
                 bestMarket = market;
                 bestOrders = orders;
                 bestChanged = changed;
+                bestFeed = slot.Feed ?? "";
+                bestLast = slot.Last;
+                bestPeak = slot.Peak;
             }
             matched = true;
         }
@@ -272,8 +284,21 @@ internal static class Program
             DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff"),
             (int)Math.Round(bestMarket),
             ordersMs,
-            now - bestChanged);
+            now - bestChanged,
+            bestFeed,
+            bestLast,
+            bestPeak);
         return true;
+    }
+
+    /// <summary>变化时刻相同：有名字的优于没名字的；同为有/无名字时取较大的 market。</summary>
+    static bool Prefer(Slot slot, string bestFeed, double market, double bestMarket)
+    {
+        bool named = !string.IsNullOrEmpty(slot.Feed);
+        bool bestNamed = !string.IsNullOrEmpty(bestFeed);
+        if (named != bestNamed)
+            return named;
+        return market > bestMarket;
     }
 
     static bool ReadSlot(nint handle, Slot slot, out double market, out double orders)
@@ -360,7 +385,10 @@ internal static class Program
             return false;
         if (!int.TryParse(part[2], out int market) || !int.TryParse(part[3], out int orders))
             return false;
-        slot = new Slot(obj, mt, market, orders);
+        string feed = part.Length >= 5 ? part[4] : "";
+        int? last = part.Length >= 6 && int.TryParse(part[5], out int lv) ? lv : null;
+        int? peak = part.Length >= 7 && int.TryParse(part[6], out int pv) ? pv : null;
+        slot = new Slot(obj, mt, market, orders, feed, last, peak, null);
         return true;
     }
 
@@ -377,7 +405,10 @@ internal static class Program
             text.Append('R').Append('\t').Append(rangeStart).Append('\t').Append(rangeEnd).Append('\n');
         foreach (var slot in found.Slots)
             text.Append('S').Append('\t').Append(slot.Obj).Append('\t').Append(slot.Mt).Append('\t')
-                .Append(slot.MarketOff).Append('\t').Append(slot.OrdersOff).Append('\n');
+                .Append(slot.MarketOff).Append('\t').Append(slot.OrdersOff).Append('\t')
+                .Append(slot.Feed ?? "").Append('\t')
+                .Append(slot.Last is int l ? l.ToString() : "").Append('\t')
+                .Append(slot.Peak is int pk ? pk.ToString() : "").Append('\n');
         AtomicWrite(Path.Combine(Path.GetTempPath(), CacheName), text.ToString());
     }
 
@@ -413,16 +444,26 @@ internal static class Program
     static void WriteLive(string state, LiveSample sample)
     {
         string orders = sample.Orders > 0 ? sample.Orders.ToString() : "";
-        string line = string.Join('\t', sample.Stamp, sample.Market.ToString(), orders, state,
-            (++_seq).ToString(), sample.ChangedAgeMs.ToString()) + "\n";
+        // 1.0.8：始终写满 9 列；feed/last/peak 读不到就空。旧监视器只看前 6 列。
+        string line = string.Join('\t',
+            sample.Stamp,
+            sample.Market.ToString(),
+            orders,
+            state,
+            (++_seq).ToString(),
+            sample.ChangedAgeMs.ToString(),
+            sample.Feed ?? "",
+            sample.Last is int last ? last.ToString() : "",
+            sample.Peak is int peak ? peak.ToString() : "") + "\n";
         TryAtomicWrite(Path.Combine(Path.GetTempPath(), LiveName), line);
     }
 
     /// <summary>没有读数时也每秒写一行状态，监视器据此知道探针活着、卡在哪一步。</summary>
     static void WriteState(string state)
     {
+        // 状态行也补齐到 9 列
         string line = string.Join('\t', DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff"), "", "", state,
-            (++_seq).ToString(), "") + "\n";
+            (++_seq).ToString(), "", "", "", "") + "\n";
         TryAtomicWrite(Path.Combine(Path.GetTempPath(), LiveName), line);
     }
 
@@ -466,7 +507,7 @@ internal static class Program
         public uint Hi;
     }
 
-    sealed record LiveSample(string Stamp, int Market, int Orders, long ChangedAgeMs)
+    sealed record LiveSample(string Stamp, int Market, int Orders, long ChangedAgeMs, string Feed = "", int? Last = null, int? Peak = null)
     {
         internal static LiveSample None { get; } = new("", 0, 0, 0);
     }

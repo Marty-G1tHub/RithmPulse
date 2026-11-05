@@ -209,21 +209,27 @@ def parse_app(text: str, not_before: datetime | None = None) -> dict:
     return state.to_dict()
 
 
-# LiveProbe 写出的一行：stamp \t market \t orders \t state \t seq \t changed_age_ms \n
-# 1.0.3 加 incompatible（ATAS 版本对不上）。行格式不变，旧版窗口读到新状态只会当成没有实时数。
+# LiveProbe 写出的一行：
+# stamp \t market \t orders \t state \t seq \t changed_age_ms [\t feed \t last \t peak] \n
+# 前 6 列是 1.0–1.0.7 的格式；1.0.8 末尾追加连接器名、最后一笔、峰值（读不到留空）。
+# 解析端：≥6 列且前 6 列合法即认；旧 6 列与新 9 列都通。
 LIVE_STATES = {"ok", "stale", "zero", "scanning", "no_atas", "access_denied", "not_found", "error", "incompatible"}
 
 
 def parse_live_text(text: str) -> dict | None:
-    """不完整的行（探针写到一半、旧格式、乱码）一律返回 None（1.0 修复 G1）。"""
+    """不完整的行（探针写到一半、乱码）一律返回 None（1.0 修复 G1）。
+    兼容旧 6 列；1.0.8 起允许末尾追加 feed / last / peak（缺列或空串视为没有）。"""
     if not text.endswith("\n"):
         return None
     rows = text.rstrip("\r\n").splitlines()
     line = rows[-1] if rows else ""
     parts = line.split("\t")
-    if len(parts) != 6:
+    if len(parts) < 6:
         return None
-    stamp, market_s, orders_s, state, seq_s, age_s = (p.strip() for p in parts)
+    stamp, market_s, orders_s, state, seq_s, age_s = (p.strip() for p in parts[:6])
+    feed = parts[6].strip() if len(parts) > 6 else ""
+    last_s = parts[7].strip() if len(parts) > 7 else ""
+    peak_s = parts[8].strip() if len(parts) > 8 else ""
     if state not in LIVE_STATES:
         return None
     try:
@@ -231,6 +237,8 @@ def parse_live_text(text: str) -> dict | None:
         changed_age_ms = int(age_s) if age_s else None
         market = _ms(market_s)
         orders = _ms(orders_s)
+        last = _ms(last_s) if last_s else None
+        peak = _ms(peak_s) if peak_s else None
     except (ValueError, OverflowError):
         return None
     return {
@@ -240,7 +248,11 @@ def parse_live_text(text: str) -> dict | None:
         "state": state,
         "seq": seq,
         "changed_age_ms": changed_age_ms,
+        "feed": feed,
+        "last": last,
+        "peak": peak,
     }
+
 
 
 def _ms(text: str) -> int | None:

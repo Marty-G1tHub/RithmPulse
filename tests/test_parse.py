@@ -120,3 +120,18 @@ def test_app_latency_keeps_connector_name():  # 1.0.7
     assert parse.feed_kind("Rithmic") == "Rithmic" and parse.feed_kind("") == ""
     # 旧格式没有连接器名
     assert parse.parse_app("2026-01-05 09:12:00 WARN market data latency: median 40 ms, peak 80 ms\n")["feed"] == ""
+
+
+def test_live_line_with_feed_last_peak():
+    """1.0.8：9 列 live 行解析；旧 6 列仍通；缺字段留空。"""
+    old = "2026-01-05 12:00:00.123\t146\t12\tok\t7\t500\n"
+    got = parse.parse_live_text(old)
+    assert got["market"] == 146 and got["feed"] == "" and got["last"] is None and got["peak"] is None
+    full = "2026-01-05 12:00:00.123\t146\t12\tok\t7\t500\tdxFeed prop Data\t95\t210\n"
+    got = parse.parse_live_text(full)
+    assert got["feed"] == "dxFeed prop Data" and got["last"] == 95 and got["peak"] == 210
+    partial = "2026-01-05 12:00:00.123\t146\t\tok\t7\t500\tRithmic Paper\t\t\n"
+    got = parse.parse_live_text(partial)
+    assert got["feed"] == "Rithmic Paper" and got["last"] is None and got["peak"] is None
+    # 多于 9 列也只取前几列相关字段（容错），但至少 6 列
+    assert parse.parse_live_text("a\tb\tc\n") is None
