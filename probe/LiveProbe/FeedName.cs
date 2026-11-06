@@ -130,6 +130,7 @@ internal static class FeedName
         Check(PlausibleLast(1, 109) == null, "last=1 vs 109 dropped");
         Check(PlausibleLast(95, 109) == 95, "last=95 kept");
         Check(PlausiblePeak(40, 109) == null && PlausiblePeak(300, 109) == 300, "peak sanity");
+        bad += Rescan.SelfTest();
         Console.WriteLine(bad == 0 ? "selftest ok" : $"selftest failed={bad}");
         return bad == 0 ? 0 : 1;
     }

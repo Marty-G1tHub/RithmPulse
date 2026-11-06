@@ -218,3 +218,51 @@ def test_rithmic_down_keeps_dxfeed_source(tree):
     write_live_rows(tree.live, [(571, "Rithmic[Apex]")], seq=2)
     snap = col.poll()
     assert snap["latency_source"] != "live" and snap["live_market_down"]
+
+
+def test_live_recovery_does_not_keep_old_value(tree):
+    """1.0.10：ok → not_found/scanning → ok(新值)：旧延迟不得继续显示。"""
+    (tree.rlog / "rlogs_20260105090000.000").write_text(login_block())
+    (tree.app / "app_20260105.log").write_text("")
+    col = make(tree)
+    write_live(tree.live, 120, seq=1)
+    snap = col.poll()
+    assert snap["median"] == 120 and snap["latency_source"] == "live"
+    write_live(tree.live, "", state="not_found", seq=2)
+    snap = col.poll()
+    assert snap["latency_source"] != "live" and snap["probe_state"] == "not_found"
+    write_live(tree.live, 85, seq=3)
+    snap = col.poll()
+    assert snap["latency_source"] == "live" and snap["median"] == 85
+
+
+def test_scanning_heartbeat_drops_stale_live_value(tree):
+    """1.0.10：探针进入 scanning 时不得继续采用上一秒的 ok 读数。"""
+    (tree.rlog / "rlogs_20260105090000.000").write_text(login_block())
+    (tree.app / "app_20260105.log").write_text(
+        "2026-01-05 10:05:00 WARN Latency manager: Rithmic Paper Trading market data latency: median 200 ms, peak 400 ms\n"
+    )
+    col = make(tree)
+    write_live(tree.live, 120, seq=1)
+    assert col.poll()["latency_source"] == "live"
+    write_live(tree.live, "", state="scanning", seq=2)
+    snap = col.poll()
+    assert snap["latency_source"] != "live" and snap["probe_state"] == "scanning"
+    # 回退日志时也不是 120
+    assert snap["median"] != 120
+
+
+def test_dual_source_after_rithmic_gone_does_not_keep_old_rithmic(tree):
+    """1.0.10：双源文件变成只剩 dxFeed 时，快照里不得残留旧 Rithmic 读数。"""
+    (tree.rlog / "rlogs_20260105090000.000").write_text(login_block())
+    (tree.app / "app_20260105.log").write_text("")
+    col = make(tree)
+    write_live_rows(tree.live, [(571, "Rithmic[Apex]"), (108, "TheTradingPit dxFeed")], seq=1)
+    snap = col.poll()
+    assert [s["kind"] for s in snap["sources"]] == ["dxFeed", "Rithmic"]
+    write_live_rows(tree.live, [(95, "TheTradingPit dxFeed")], seq=2)
+    snap = col.poll()
+    assert snap["latency_source"] == "live" and snap["median"] == 95
+    assert [s["kind"] for s in snap["sources"]] == ["dxFeed"]
+    assert all(s["kind"] != "Rithmic" for s in snap["sources"])
+

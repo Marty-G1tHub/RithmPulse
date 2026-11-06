@@ -46,7 +46,7 @@
 
 延迟有两个来源：
 
-1. **实时**：ATAS 在运行时，内置的 LiveProbe 只读附着 ATAS 进程，找到 `ConnectorLatencyAdapter`，之后每秒读一次行情延迟。数值 60 秒没变化视为停滞，不再当实时数使用
+1. **实时**：ATAS 在运行时，内置的 LiveProbe 只读附着 ATAS 进程，找到 `ConnectorLatencyAdapter`，之后每秒读一次行情延迟。数值 60 秒没变化视为停滞，不再当实时数使用。ATAS 退出重开或行情源断线重连后会自动重新查找新的延迟对象（约数秒到十余秒），查找期间顶栏回退日志并显示“正在扫描”
 2. **日志**：ATAS 只在延迟异常或恢复时往 app 日志写一行。没有实时数时显示最近一条，并标出是多久之前的
 
 **行情源**：延迟旁标“dxFeed 延迟” / “Rithmic 延迟”，详情“行情源”写连接器全名。优先用 LiveProbe 从 ATAS 内存认出的连接器名；认不出时回退到 app 日志 `Latency manager: …` 行（ATAS 只在延迟异常或恢复时写）。还没有带名字的记录时显示“未知”。最近的延迟来自 dxFeed 时，Rithmic rlog 里 Market Data 的断开不再拦住实时读数。

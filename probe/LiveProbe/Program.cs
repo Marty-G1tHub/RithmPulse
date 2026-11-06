@@ -20,22 +20,27 @@ using System.Text;
 ///
 /// 1.0.3：ATAS 版本对不上（没有 CLR、找不到类型、延迟字段认不出）时写 incompatible，
 /// 不再和“暂时没找到对象”的 not_found 混在一起。
+///
+/// 1.0.10：ATAS 退出重开 / 连接器断线重连后重新发现：
+/// - 同一 ATAS 进程里只要有一路还能读，旧逻辑从不整表重扫，Rithmic 换了新 adapter 就盯死旧地址。
+///   现在按行情源种类缺口、主读数 stale、读失败、保底周期触发 ClrMD 重找，有结果就整表替换。
+/// - 完整查找可能要数秒：期间每秒写 scanning 心跳，避免监视器把探针当成死了。
+/// - ATAS 暂时退出时探针继续等（仍受 --parent 约束），不再 20 秒无进程就自杀。
 /// </summary>
 internal static class Program
 {
     // 以下文件名和互斥体是与 Python 端、已安装旧版 RithmicWatch 共用的兼容名，不随 RithmPulse 更名。
     const string LiveName = "ATASX-rithmic-live.txt";
     const string CacheName = "ATASX-rithmic-slot.txt";
-    const string CacheVersion = "v5";  // 1.0.9：名字改走白名单，1.0.8 缓存里可能有 AX 这类误认名，作废
+    const string CacheVersion = "v5";  // 1.0.9：名字改走白名单；1.0.10 缓存格式不变
     const string MutexName = @"Local\RithmicWatchLiveProbe";
     const uint ProcessRights = 0x0010 | 0x0400;
     const uint Synchronize = 0x00100000;
-    const long StaleMs = 60_000;
-    const long StaleRescanMs = 300_000;
-    const long FullScanMs = 60_000;
+    static long StaleMs => Rescan.StaleMs;
 
     static long _seq;
     static nint _parent;
+    static readonly object LiveGate = new();
 
     static int Main(string[] args)
     {
@@ -77,7 +82,6 @@ internal static class Program
 
     static int RunDaemon(int? pidArg)
     {
-        int miss = 0;
         int backoff = 1000;
         int lastError = -1;
         while (!ParentGone())
@@ -85,13 +89,11 @@ internal static class Program
             int pid = pidArg ?? FirstPid();
             if (pid == 0)
             {
+                // 1.0.10：ATAS 退出后继续等重开（由 --parent 收束），不再 20 秒无进程就退出。
                 WriteState("no_atas");
-                if (++miss > 20)
-                    return 0;
                 Thread.Sleep(1000);
                 continue;
             }
-            miss = 0;
             nint handle = OpenProcess(ProcessRights, false, pid);
             if (handle == 0)
             {
@@ -138,10 +140,9 @@ internal static class Program
         WriteState("scanning");
         var slots = LoadSlots(pid, start, handle);
         var tracker = new Dictionary<ulong, Seen>();
-        var stale = new HashSet<ulong>();
+        var expectedKinds = Rescan.KindsFrom(slots);
+        long lastDiscover = Environment.TickCount64;
         int failed = 0;
-        long nextScan = slots.Count == 0 ? Environment.TickCount64 + FullScanMs : 0;
-        long nextStaleRescan = 0;
         while (StillRunning(handle))
         {
             if (ParentGone())
@@ -151,39 +152,67 @@ internal static class Program
             {
                 failed++;
                 WriteState(slots.Count == 0 && Finder.Incompatible ? "incompatible" : "not_found");
-                if (failed < 3 || now < nextScan)
+                if (Rescan.NeedDiscover(now, lastDiscover, sampleOk: false, bestStale: false,
+                        kindGap: false, slotsEmpty: slots.Count == 0) || failed >= 3)
                 {
-                    Thread.Sleep(1000);
-                    continue;
+                    Rediscover(pid, start, handle, ref slots, tracker, ref expectedKinds, ref lastDiscover, force: true);
+                    failed = 0;
                 }
-                nextScan = now + FullScanMs;
-                failed = 0;
-                WriteState("scanning");
-                slots = LoadSlots(pid, start, handle, force: true);
-                tracker.Clear();
+                Thread.Sleep(1000);
                 continue;
             }
             failed = 0;
-            string state = sample.Market <= 0 ? "zero" : sample.ChangedAgeMs > StaleMs ? "stale" : "ok";
+            // 丢掉本轮读失败的孤儿地址（方法表对不上 / 读不了），避免继续当活源
+            var readable = new HashSet<ulong>();
+            foreach (var row in all)
+                if (row.Obj != 0)
+                    readable.Add(row.Obj);
+            int before = slots.Count;
+            slots = Rescan.DropUnread(slots, readable);
+            if (slots.Count != before)
+                ProbeLog.Write($"drop unread slots {before}->{slots.Count}");
+
+            bool bestStale = sample.ChangedAgeMs > StaleMs;
+            bool kindGap = Rescan.KindGap(expectedKinds,
+                all.Select(a => (a.Feed, a.ChangedAgeMs)));
+            string state = sample.Market <= 0 ? "zero" : bestStale ? "stale" : "ok";
             WriteLive(state, sample, all);
-            if (state == "stale" && now >= nextStaleRescan)
+
+            if (Rescan.NeedDiscover(now, lastDiscover, sampleOk: true, bestStale, kindGap, slotsEmpty: false))
             {
-                nextStaleRescan = now + StaleRescanMs;
-                foreach (var (obj, seen) in tracker)
-                    if (now - seen.ChangedAt > StaleMs)
-                        stale.Add(obj);
-                ProbeLog.Write($"stale {sample.ChangedAgeMs}ms, rescanning without {stale.Count} old objects");
+                string why = kindGap ? "kind_gap" : bestStale ? "stale" : "periodic";
+                ProbeLog.Write($"rediscover why={why} age={sample.ChangedAgeMs}ms kinds={string.Join(",", expectedKinds)}");
                 WriteState("scanning");
-                var fresh = Finder.Find(pid, handle, stale);
-                if (fresh.Slots.Count > 0)
-                {
-                    SaveCache(pid, start, fresh);
-                    slots = fresh.Slots.Concat(slots.Where(s => !fresh.Slots.Contains(s))).ToList();
-                }
+                Rediscover(pid, start, handle, ref slots, tracker, ref expectedKinds, ref lastDiscover, force: true);
             }
             Thread.Sleep(1000);
         }
         return true;
+    }
+
+    static void Rediscover(
+        int pid, long start, nint handle,
+        ref List<Slot> slots, Dictionary<ulong, Seen> tracker,
+        ref HashSet<string> expectedKinds, ref long lastDiscover, bool force)
+    {
+        _ = force;
+        using (LiveBeat.Scanning())
+        {
+            var fresh = Finder.Find(pid, handle);
+            lastDiscover = Environment.TickCount64;
+            var merged = Rescan.MergeSlots(slots, fresh.Slots);
+            if (fresh.Slots.Count > 0)
+            {
+                SaveCache(pid, start, fresh);
+                // 整表重找后清空年龄：否则旧地址的 ChangedAt 会让软停滞立刻再次触发重查
+                tracker.Clear();
+                slots = merged;
+                expectedKinds = Rescan.KindsFrom(slots);
+                ProbeLog.Write($"rediscover slots={slots.Count} kinds={string.Join(",", expectedKinds)}");
+            }
+            else
+                ProbeLog.Write("rediscover miss, keeping previous slots");
+        }
     }
 
     static bool SampleOnce(int? pidArg, out LiveSample sample, out List<LiveSample> all)
@@ -218,7 +247,7 @@ internal static class Program
         // 方法表和字段偏移不会变。对象只在原来那一段里挪动，不必再附着诊断会话。
         // 1.0.9：上次认出过连接器名时不走窄扫（窄扫拿不到名字，也可能只找到一个源），直接完整查找。
         bool hadNames = cached.Slots.Any(x => !string.IsNullOrEmpty(x.Feed));
-        if (!hadNames && cached.Shape.Mt != 0 && cached.Ranges.Count > 0)
+        if (!force && !hadNames && cached.Shape.Mt != 0 && cached.Ranges.Count > 0)
         {
             var narrow = Finder.Scan(handle, cached.Shape, cached.Ranges);
             if (narrow.Slots.Count > 0 && TrySample(handle, narrow.Slots, null, out _, out _))
@@ -230,7 +259,9 @@ internal static class Program
             ProbeLog.Write("range miss");
         }
         var sw = Stopwatch.StartNew();
-        var found = Finder.Find(pid, handle);
+        ScanResult found;
+        using (LiveBeat.Scanning())
+            found = Finder.Find(pid, handle);
         if (found.Slots.Count > 0)
             SaveCache(pid, start, found);
         ProbeLog.Write($"find {sw.ElapsedMilliseconds}ms slots={found.Slots.Count}");
@@ -277,7 +308,7 @@ internal static class Program
             int ordersMs = orders > 0 && orders < 3_600_000 ? (int)Math.Round(orders) : 0;
             string feed = FeedName.LooksLikeFeed(slot.Feed) ? slot.Feed : "";
             var cur = new LiveSample(stamp, m, ordersMs, now - changed, feed,
-                FeedName.PlausibleLast(slot.Last, m), FeedName.PlausiblePeak(slot.Peak, m), moved);
+                FeedName.PlausibleLast(slot.Last, m), FeedName.PlausiblePeak(slot.Peak, m), moved, slot.Obj);
             all.Add(cur);
             if (best == null || Better(cur, best))
                 best = cur;
@@ -457,30 +488,34 @@ internal static class Program
     /// 1.0.9：一个读数一行。其他仍在更新的行情源写在前面，主读数写在最后一行——
     /// 1.0.8 及更早的监视器只看最后一行，照旧拿到主读数；新监视器把各行合起来显示。
     /// 同一次写入各行 seq 相同。名字一样的只留最近变过的；没名字的也写（显示为“未知”），额外行最多 3 行。
+    /// 1.0.10：不再要求 Moved（新发现的源第一秒也要能进多行显示）。
     /// </summary>
     static void WriteLive(string state, LiveSample sample, IReadOnlyList<LiveSample>? all = null)
     {
-        long seq = ++_seq;
-        var text = new StringBuilder();
-        var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
-        if (!string.IsNullOrEmpty(sample.Feed))
-            used.Add(sample.Feed);
-        int extra = 0;
-        if (all != null)
+        lock (LiveGate)
         {
-            foreach (var other in all.Where(o => !ReferenceEquals(o, sample)).OrderBy(o => o.ChangedAgeMs))
+            long seq = ++_seq;
+            var text = new StringBuilder();
+            var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (!string.IsNullOrEmpty(sample.Feed))
+                used.Add(sample.Feed);
+            int extra = 0;
+            if (all != null)
             {
-                if (other.Market <= 0 || other.ChangedAgeMs > StaleMs || !other.Moved || extra >= 3)
-                    continue;
-                // 有名字的同名只留一行；没名字的照样写，监视器显示为“未知”
-                if (!string.IsNullOrEmpty(other.Feed) && !used.Add(other.Feed))
-                    continue;
-                text.Append(LiveLine("ok", other, seq));
-                extra++;
+                foreach (var other in all.Where(o => !ReferenceEquals(o, sample)).OrderBy(o => o.ChangedAgeMs))
+                {
+                    if (other.Market <= 0 || other.ChangedAgeMs > StaleMs || extra >= 3)
+                        continue;
+                    // 有名字的同名只留一行；没名字的照样写，监视器显示为“未知”
+                    if (!string.IsNullOrEmpty(other.Feed) && !used.Add(other.Feed))
+                        continue;
+                    text.Append(LiveLine("ok", other, seq));
+                    extra++;
+                }
             }
+            text.Append(LiveLine(state, sample, seq));
+            TryAtomicWrite(Path.Combine(Path.GetTempPath(), LiveName), text.ToString());
         }
-        text.Append(LiveLine(state, sample, seq));
-        TryAtomicWrite(Path.Combine(Path.GetTempPath(), LiveName), text.ToString());
     }
 
     static string LiveLine(string state, LiveSample sample, long seq)
@@ -502,10 +537,13 @@ internal static class Program
     /// <summary>没有读数时也每秒写一行状态，监视器据此知道探针活着、卡在哪一步。</summary>
     static void WriteState(string state)
     {
-        // 状态行也补齐到 9 列
-        string line = string.Join('\t', DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff"), "", "", state,
-            (++_seq).ToString(), "", "", "", "") + "\n";
-        TryAtomicWrite(Path.Combine(Path.GetTempPath(), LiveName), line);
+        lock (LiveGate)
+        {
+            // 状态行也补齐到 9 列
+            string line = string.Join('\t', DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff"), "", "", state,
+                (++_seq).ToString(), "", "", "", "") + "\n";
+            TryAtomicWrite(Path.Combine(Path.GetTempPath(), LiveName), line);
+        }
     }
 
     static void AtomicWrite(string path, string text)
@@ -521,6 +559,37 @@ internal static class Program
         try { AtomicWrite(path, text); }
         catch (IOException) { }
         catch (UnauthorizedAccessException) { }
+    }
+
+    /// <summary>完整查找期间每秒写 scanning，避免 LIVE_ALIVE_SEC 把探针判死。</summary>
+    sealed class LiveBeat : IDisposable
+    {
+        readonly CancellationTokenSource _cts = new();
+        readonly Thread _thread;
+
+        LiveBeat()
+        {
+            _thread = new Thread(Run) { IsBackground = true, Name = "LiveProbeBeat", Priority = ThreadPriority.BelowNormal };
+            _thread.Start();
+        }
+
+        internal static LiveBeat Scanning() => new();
+
+        void Run()
+        {
+            while (!_cts.Token.WaitHandle.WaitOne(1000))
+            {
+                try { WriteState("scanning"); }
+                catch { }
+            }
+        }
+
+        public void Dispose()
+        {
+            _cts.Cancel();
+            try { _thread.Join(2000); } catch { }
+            _cts.Dispose();
+        }
     }
 
     [DllImport("kernel32.dll", SetLastError = true)]
@@ -548,7 +617,7 @@ internal static class Program
         public uint Hi;
     }
 
-    sealed record LiveSample(string Stamp, int Market, int Orders, long ChangedAgeMs, string Feed = "", int? Last = null, int? Peak = null, bool Moved = false)
+    sealed record LiveSample(string Stamp, int Market, int Orders, long ChangedAgeMs, string Feed = "", int? Last = null, int? Peak = null, bool Moved = false, ulong Obj = 0)
     {
         internal static LiveSample None { get; } = new("", 0, 0, 0);
     }

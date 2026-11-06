@@ -1,5 +1,15 @@
 # Changelog — RithmPulse（原 RithmicWatch）
 
+## 1.0.10.0 — 2026-11-06
+
+修复：ATAS 退出再打开、或 Rithmic / 行情源断线重连后，经常抓不到最新延迟。
+
+- **根因**：同一 ATAS 进程里只要还有一路 `ConnectorLatencyAdapter` 能读，探针就不整表重扫；重连后新对象进不了 slot 表，一直盯着旧地址（数值冻结或 stale）。ATAS 退出超过约 20 秒探针还会自杀，重开后要等监视器再拉起。完整 ClrMD 查找要数秒，其间不写 live，监视器会把探针判死并和旧读数竞态
+- **重发现**：按行情源种类缺口（缺席，或“一路新鲜、一路停住超过 15 秒”的部分软停滞）、主读数 stale、读失败、120 秒保底触发 ClrMD 重找；有结果就**整表替换**（旧孤儿地址不得留下冒充新值）；读失败的 slot 当场丢掉。全员停住不每 15 秒猛扫，避免休市打满 ATAS
+- **心跳**：完整查找期间每秒写 `scanning`，避免 `LIVE_ALIVE_SEC` 误判；ATAS 暂时退出时探针继续等待（仍受 `--parent` 约束），不再 20 秒无进程就退出
+- **监视器**：不论当前是否在用实时读数，都定期 `ensure_running`；scanning / not_found 时不得继续显示上一秒的 ok 延迟
+- **回归**：LiveProbe `--selftest` 覆盖换 PID、同进程换连接器、读失败再恢复、旧地址不得冒充；Python 测 recovery / scanning / 双源掉一路。1.0.9 的双源显示与名字白名单不回退；mutex、TEMP 文件名、旧单行 live 格式兼容
+
 ## 1.0.9.0 — 2026-11-05
 
 修复：dxFeed 延迟旁不显示“dxFeed”；dxFeed 与 Rithmic 同时连接时两路延迟一起显示。

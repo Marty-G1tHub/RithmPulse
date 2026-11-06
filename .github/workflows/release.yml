@@ -80,7 +80,7 @@ jobs:
             $p = Start-Process -FilePath $b.exe -ArgumentList '--version' -Wait -PassThru
             if ($p.ExitCode -ne 0) { throw "$($b.exe) --version exit code $($p.ExitCode)" }
             # 没有 ATAS 的 runner 上 --once 应返回 2（找不到进程），而不是 .NET 宿主错误码
-            # 1.0.9：连接器名白名单 / last·peak 合理性自检（AX 必须被拒）
+            # 1.0.10：连接器名白名单 + 重发现策略自检（换 PID / 换连接器 / 旧地址不得冒充）
             $t = Start-Process -FilePath $probe -ArgumentList '--selftest' -Wait -PassThru -NoNewWindow
             if ($t.ExitCode -ne 0) { throw "$probe --selftest exit code $($t.ExitCode)" }
             $q = Start-Process -FilePath $probe -ArgumentList '--once' -Wait -PassThru -NoNewWindow

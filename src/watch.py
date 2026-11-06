@@ -663,7 +663,9 @@ def reader(events: queue.Queue, stop: threading.Event, probe: ProbeSupervisor, c
         try:
             snap = collector.poll()
             now = time.monotonic()
-            if snap.get("latency_source") != "live" and now - last_attach > 3.0:
+            # 1.0.10：不论当前是否在用实时读数，都定期确保探针在跑。
+            # ATAS 退出重开后探针若已退出，不能等“不是 live”才拉起（旧 live 文件可能还在 8 秒活窗内）。
+            if now - last_attach > 3.0:
                 last_attach = now
                 probe.ensure_running()
             # 1.0.3：底栏写明实时延迟读不到的具体原因（见 reasons.py）
