@@ -257,3 +257,7 @@ python -m pytest -q tests
 - 只读：任何改动都不能改变 ATAS 的连接或行为
 - 不能拖慢 ATAS：探针低优先级，扫描限速，稳态每秒一次小读
 - 单个源文件不超过 500 行
+
+## 开发者与 Agent 接手
+
+新接手请先读仓库根目录的 `AGENTS.md`；LiveProbe 机制、关键技术决策和待验证项见 `docs/HANDOFF.md`。
