@@ -1,5 +1,30 @@
 # Changelog — RithmPulse（原 RithmicWatch）
 
+## 1.0.11.0 — 2026-12-04
+
+全面加固实时探针保真度、多源统计、测速口径与运行开销。
+
+**LiveProbe 实时探针**
+
+- **消除僵尸实时值**：`Rediscover` 不再 `tracker.Clear()`，改为 `Rescan.PruneTracker` 仅移除已消失对象地址、保留存活对象原有 `ChangedAt`，休市或断线时旧对象不再每 60 秒被洗白回 `ok`；连续未发现新对象时按 `5s → 15s → 30s → 60s → 120s` 指数退避
+- **重连不失忆 + 静默重发现**：同 PID 内 `expectedKinds` 改用并集（`UnionWith`），Rithmic 断线重连窗口期不会退化成干等 120 秒；有活源时（`periodic` / 部分 `kind_gap`）重发现期间由 `LiveBeat.KeepAlive` 继续每秒采样，前台不再每 2 分钟闪回“正在扫描”
+- **停止不兼容空转**：移除 `failed >= 3` 绕过逻辑；`incompatible` 增加 15 秒冷启动宽限期，确认版本不兼容后停止循环扫堆
+- **Last / Peak 真实实时化**：改为记录 `LiveField`（对象地址 + 方法表 + 字段偏移 + 类型），每秒 `ReadProcessMemory` 校验方法表后实时重读；移除扫描期静态 `Median` 回填；live / slot 缓存改用无 BOM UTF-8 写入（支持中文连接器名）
+
+**监视器与网络工具**
+
+- **按源分桶 5 分钟统计**：`LiveWatcher` 在过滤 `rithmic_down` 之后按行情源分桶记录，双源不再混算，已断开的 Rithmic 读数不再污染 dxFeed 分布
+- **纯 dxFeed 会话识别**：无活跃 Rithmic 日志时顶栏显示「dxFeed 已连接」并独立计本次会话时长，不再受几天前的旧 Rithmic 断开状态影响
+- **低开销守护与跨版本唤醒**：`ProbeSupervisor.ensure_running` 在自有探针存活时不再每 3 秒做全系统进程快照；`focus_window` 增加 `EnumWindows` 标题前缀回退，跨版本双击也能唤醒已有窗口
+- **SNTP 对齐 ATAS**：优先查 `sntp.atas.net`，过滤高 RTT（>500 ms）失真样本；同步 `reasons.py` 中 `not_found` / `stale` 说明
+
+**节点测速与工程**
+
+- **中位数 + 抖动**：Rithmic 与 dxFeed 评分改用中位数（拒绝单次冷启动尖峰），表格说明列展示波动；ATAS 节点维持原脚本评分公式并补充波动显示
+- **dxFeed 跨协议同口径**：443（2-RTT TLS）与 6450（1-RTT TCP）同时直连可用时，推荐排名按 1-RTT TCP 中位数同口径比较
+- **Rithmic 快速模式与 UI 优化**：测速窗默认仅测 15 个网关服务器（约 2 秒完成），勾选「测全部地址」可展开全量 77 端点；标注 Colo 75 聚合/非聚合区别；进度原地更新不重建整表，支持点击单个网关按需展开
+- **规则一致性**：新增共享用例 `tests/feed_name_cases.json`，统一校验 Python `parse.py` 与 C# `FeedName.cs` 白名单关键词
+
 ## 1.0.10.0 — 2026-11-06
 
 修复：ATAS 退出再打开、或 Rithmic / 行情源断线重连后，经常抓不到最新延迟。

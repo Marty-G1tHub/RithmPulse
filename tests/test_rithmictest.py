@@ -1,7 +1,4 @@
-"""1.0.5 Rithmic 网关测速：内置地址表、生成脚本、并发测速、按网关汇总、DNS 失败、fake-ip 提示。
-
-全部用假的 DNS / TCP / ICMP，不碰网络。
-"""
+"""1.0.5–1.0.11 Rithmic 网关测速：内置地址表、生成脚本、并发测速、中位数/抖动、快速模式、fake-ip 提示。"""
 import os
 import subprocess
 import sys
@@ -21,9 +18,6 @@ sys.path.insert(0, str(ROOT / "tools"))
 import gen_rithmic_nodes  # noqa: E402
 
 
-# ---------------------------------------------------------------- 内置数据与生成脚本
-
-
 def test_generated_module_is_up_to_date():
     out = subprocess.run([sys.executable, str(ROOT / "tools" / "gen_rithmic_nodes.py"), "--check"],
                          capture_output=True, text=True, encoding="utf-8", errors="replace",
@@ -39,10 +33,12 @@ def test_builtin_gateways_cover_all_files():
     names = [g.name for g in gws]
     assert names == sorted(names, key=str.lower) and "Frankfurt" in names and "Chicago Area Summary" in names
     for g in gws:
-        assert g.broker is not None, g.name  # 每个网关都有自己的服务器
+        assert g.broker is not None, g.name
         assert g.endpoints[0] is g.broker
     targets = rithmictest.unique_targets(gws)
     assert len(targets) >= 70 and len(targets) == len(set(targets))
+    fast_targets = rithmictest.unique_targets(gws, brokers_only=True)
+    assert 10 <= len(fast_targets) <= 15
     for host, port in targets:
         assert gen_rithmic_nodes.valid_host(host) and 0 < port < 65536
 
@@ -68,13 +64,11 @@ def test_generator_keeps_first_section_and_merges_roles():
     text = ("Gateway Name : G\n"
             "   * MML_LOC_BROK_ADDR=a.rithmic.com:1~b.rithmic.com:2\n"
             "   * MML_DMN_SRVR_ADDR=b.rithmic.com:2~c.theomne.net:3\n"
-            "   * MML_LOC_BROK_ADDR=zzz.rithmic.com:9\n")  # .NET 段重复的键不再读
+            "   * MML_LOC_BROK_ADDR=zzz.rithmic.com:9\n")
     eps = gen_rithmic_nodes.parse(text, "t")["endpoints"]
     assert eps == [("a.rithmic.com", 1, ("broker",)), ("b.rithmic.com", 2, ("broker", "domain")),
                    ("c.theomne.net", 3, ("domain",))]
 
-
-# ---------------------------------------------------------------- 运行与汇总
 
 SHARED = Endpoint("d.rithmic.com", 65000, ("domain",))
 GWS = [
@@ -128,11 +122,36 @@ def test_each_host_resolved_once_and_each_target_tested_once():
     report, f = run(workers=3)
     assert sorted(f.resolved) == sorted({"a.rithmic.com", "b.rithmic.com", "d.rithmic.com", "g.rithmic.com",
                                          "x.rithmic.com"})
-    # d.rithmic.com:65000 被三个网关共用，只测一次（3 次 TCP）
     assert f.connects.count(("203.0.113.4", 65000)) == 3
     assert report.targets == 5 and report.hosts == 5
     shared = [r for g in report.gateways for e, r in g.endpoints if e.host == "d.rithmic.com"]
     assert len(shared) == 3 and all(r is shared[0] for r in shared)
+
+
+def test_brokers_only_fast_mode_skips_shared_endpoints():
+    report, f = run(brokers_only=True)
+    assert report.brokers_only is True
+    assert report.targets == 3
+    assert ("203.0.113.4", 65000) not in f.connects
+    assert "x.rithmic.com" not in f.resolved
+    assert report.best.name == "Beta" and "快速模式" in report.reason()
+
+
+def test_gateway_score_is_broker_median_and_rejects_spike():
+    fakes = Fakes(tcp={**TCP, "203.0.113.2": [420.0, 25.0, 26.0]})
+    report, _ = run(fakes)
+    beta = next(g for g in report.gateways if g.name == "Beta")
+    assert beta.score == 26.0 and beta.broker.tcp_jitter == 395.0
+    assert report.best is beta
+    assert "波动 395 ms" in report.reason()
+
+
+def test_colo75_summary_vs_nonsummary_feed_mode():
+    gws = rithmictest.builtin_gateways()
+    c75 = next(g for g in gws if g.name == "Colo 75")
+    c75s = next(g for g in gws if g.name == "Colo 75 Summary")
+    assert rithmictest.GatewayResult(c75, []).feed_mode == "非聚合逐笔"
+    assert rithmictest.GatewayResult(c75s, []).feed_mode == "聚合行情"
 
 
 def test_gateway_score_is_broker_tcp_and_best_is_recommended():
@@ -145,7 +164,7 @@ def test_gateway_score_is_broker_tcp_and_best_is_recommended():
     assert (beta.reachable, beta.total, beta.fastest, beta.median) == (2, 3, 26, 63)
     assert (gamma.reachable, gamma.total) == (1, 2)
     reason = report.reason()
-    assert reason.startswith("网关服务器 b.rithmic.com:63100 TCP 平均 26 ms") and "可达 2/3" in reason
+    assert reason.startswith("网关服务器 b.rithmic.com:63100 TCP 中位 26 ms") and "可达 2/3" in reason
 
 
 def test_partial_tcp_failures_add_penalty():
@@ -199,7 +218,7 @@ def test_concurrency_is_bounded_but_parallel():
     elapsed = time.perf_counter() - start
     assert 2 <= f.peak <= 6
     assert len(f.connects) == 120
-    assert elapsed < 120 * 0.01  # 并发比串行快
+    assert elapsed < 120 * 0.01
     assert report.best.name == "G00"
     assert sorted(d for d, _ in seen) == list(range(1, 81)) and {t for _, t in seen} == {80}
 
@@ -248,7 +267,7 @@ def test_icmp_is_optional_and_uses_one_pinger_per_worker():
     pinged = [ip for p in made for ip in p.calls]
     assert sorted(set(pinged)) == sorted(set(DNS.values())) and len(pinged) == 4 * len(DNS)
     assert report.best.broker.avg_ping == 12.0
-    assert report.best.score == 26  # ping 只显示，不参与评分
+    assert report.best.score == 26
 
 
 def test_icmp_skips_fake_ip():
@@ -266,9 +285,6 @@ def test_icmp_skips_fake_ip():
     dns = {k: "198.18.0.9" for k in DNS}
     run(Fakes(dns=dns), make_pinger=Pinger)
     assert all(not p.calls for p in made)
-
-
-# ---------------------------------------------------------------- 上次结果
 
 
 def test_last_result_keeps_both_parts():
