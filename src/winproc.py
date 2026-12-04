@@ -81,13 +81,43 @@ def create_single_mutex(name: str):
     return handle
 
 
+def _find_window_by_prefix(user32, prefixes: tuple[str, ...]):
+    """1.0.11：按标题前缀查找已有窗口，跨版本双击时也能唤醒旧版窗口。"""
+    found = [None]
+    enum_proc = ctypes.WINFUNCTYPE(wintypes.BOOL, ctypes.c_void_p, wintypes.LPARAM)
+    user32.EnumWindows.argtypes = [enum_proc, wintypes.LPARAM]
+    user32.EnumWindows.restype = wintypes.BOOL
+    user32.GetWindowTextLengthW.argtypes = [ctypes.c_void_p]
+    user32.GetWindowTextLengthW.restype = ctypes.c_int
+    user32.GetWindowTextW.argtypes = [ctypes.c_void_p, wintypes.LPWSTR, ctypes.c_int]
+    user32.GetWindowTextW.restype = ctypes.c_int
+
+    def callback(hwnd, _lparam):
+        length = user32.GetWindowTextLengthW(hwnd)
+        if length <= 0:
+            return True
+        buf = ctypes.create_unicode_buffer(length + 1)
+        user32.GetWindowTextW(hwnd, buf, length + 1)
+        text = buf.value
+        if any(text.startswith(p) for p in prefixes if p):
+            found[0] = hwnd
+            return False
+        return True
+
+    user32.EnumWindows(enum_proc(callback), 0)
+    return found[0]
+
+
 def focus_window(title: str) -> None:
-    """把已在运行的那个窗口提到前台。"""
+    """把已在运行的那个窗口提到前台（支持跨版本标题前缀匹配）。"""
     try:
         user32 = ctypes.WinDLL("user32", use_last_error=True)
         user32.FindWindowW.restype = ctypes.c_void_p
         user32.FindWindowW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR]
         hwnd = user32.FindWindowW(None, title)
+        if not hwnd:
+            prefix = (title or "").split()[0] if (title or "").strip() else "RithmPulse"
+            hwnd = _find_window_by_prefix(user32, (prefix, "RithmPulse", "RithmicWatch"))
         if hwnd:
             user32.ShowWindow.argtypes = [ctypes.c_void_p, ctypes.c_int]
             user32.SetForegroundWindow.argtypes = [ctypes.c_void_p]

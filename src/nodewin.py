@@ -1,4 +1,4 @@
-"""节点测速窗口（1.0.4 起；1.0.5 加 Rithmic 网关；1.0.6 统一表格样式；1.0.7 加 dxFeed）。
+"""节点测速窗口（1.0.4 起；1.0.6 统一表格样式；1.0.7 加 dxFeed；1.0.11 快速测速/原地更新进度/按网关折叠展开）。
 
 ATAS 节点、Rithmic 网关和 dxFeed 服务器共用同一套表格：相同列、字体、行高、内边距和颜色。
 模式：ATAS 节点 / Rithmic 网关 / dxFeed / 全部（ATAS → Rithmic → dxFeed，串行）。只读建议，不改 ATAS 设置。
@@ -17,7 +17,7 @@ import rithmictest
 import uistate
 from theme import ACCENT, ACCENT_SOFT, BG, FAINT, INK, MUTED, OK, SELECT, SURFACE, UPDATE, Hairline, font_cjk, font_mono
 
-# 两种结果共用同一组列：Rithmic 的“地址”是网关服务器 host:port，“丢包”在无 ping 时显示 TCP 失败率
+# 统一表头列：ATAS / Rithmic / dxFeed 共用一套渲染
 COLUMNS = ("节点", "地址", "平均 ping", "最小", "最大", "丢包", "TCP", "评分", "")
 READ_ONLY = "只读建议：不会修改 ATAS 的任何设置，换节点 / 网关请在 ATAS 里自己选。"
 MODES = (("atas", "ATAS 节点"), ("rithmic", "Rithmic 网关"), ("dxfeed", "dxFeed"), ("all", "全部"))
@@ -38,6 +38,7 @@ def default_tools() -> dict:
         "save": nodetest.save_last,
         "gateways": None,
         "workers": rithmictest.WORKERS,
+        "rithmic_full": False,  # 1.0.11：默认仅测 15 个网关服务器（~2 秒），勾选“测全部地址”才测全部 77 端点
         "dx_nodes": None,
         "tls": dxfeedtest.tls_connect_ms,
         "dx_workers": dxfeedtest.WORKERS,
@@ -76,12 +77,15 @@ class NodeTestWindow:
         self.running_mode = ""
         self.mode = tk.StringVar(self.win, value=self.tools.get("mode") or "all")
         self.rping = tk.BooleanVar(self.win, value=False)
+        self.rfull = tk.BooleanVar(self.win, value=bool(self.tools.get("rithmic_full", False)))
         self.show_all = tk.BooleanVar(self.win, value=False)
+        self._expanded: set[str] = set()
+        self._rprogress_lbl: tk.Label | None = None
+        self._dprogress_lbl: tk.Label | None = None
         self._wheel_pending = 0
         self._build()
         self.start()
 
-    # ------------------------------------------------------------ 界面
     def _build(self) -> None:
         win = self.win
         head = tk.Frame(win, bg=BG)
@@ -102,6 +106,10 @@ class NodeTestWindow:
                                         selectcolor=SURFACE, activebackground=BG, font=font_cjk(NOTE_FONT),
                                         highlightthickness=0)
         self.rping_box.pack(side="left", padx=(14, 0))
+        self.rfull_box = tk.Checkbutton(opts, text="测全部地址", variable=self.rfull, bg=BG, fg=MUTED,
+                                        selectcolor=SURFACE, activebackground=BG, font=font_cjk(NOTE_FONT),
+                                        highlightthickness=0)
+        self.rfull_box.pack(side="left", padx=(8, 0))
         self.show_all_box = tk.Checkbutton(opts, text="显示每个地址", variable=self.show_all,
                                            command=self._paint_table, bg=BG, fg=MUTED, selectcolor=SURFACE,
                                            activebackground=BG, font=font_cjk(NOTE_FONT), highlightthickness=0)
@@ -134,7 +142,7 @@ class NodeTestWindow:
                               justify="left", wraplength=wrap)
         self.notes.pack(fill="x", pady=(4, 0))
 
-        # 结果区：可滚动的共用表格（ATAS / Rithmic 同一套单元格）
+        # 结果区：可滚动的共用表格（ATAS / Rithmic / dxFeed 同一套单元格）
         self.scroll = tk.Frame(win, bg=SURFACE)
         self.scroll.pack(fill="both", expand=True, padx=24, pady=(10, 6))
         self.vbar = tk.Scrollbar(self.scroll, orient="vertical")
@@ -182,7 +190,6 @@ class NodeTestWindow:
         """1.0.6 起只有一张表，模式只影响画什么，不再拆两个可视区域。"""
         if self.closed:
             return
-        # scroll 始终占满；空模式也不拆掉，避免布局抖动
 
     def _mode_changed(self) -> None:
         if self.closed:
@@ -190,19 +197,33 @@ class NodeTestWindow:
         if not (self.thread and self.thread.is_alive()):
             self._paint_table()
 
+    def _toggle_gateway(self, name: str) -> None:
+        if self.closed:
+            return
+        if name in self._expanded:
+            self._expanded.discard(name)
+        else:
+            self._expanded.add(name)
+        self._paint_table()
+
     def _cell(self, row: int, col: int, text: str, fg: str, bg: str, mono: bool = False,
-              span: int = 1, anchor: str | None = None, wrap: int = 0) -> None:
+              span: int = 1, anchor: str | None = None, wrap: int = 0, on_click=None) -> tk.Label:
         if anchor is None:
             anchor = "e" if 2 <= col <= 7 else "w"
-        kw = {}
+        kw: dict = {}
         if wrap:
             kw["wraplength"] = wrap
             if anchor == "w":
                 kw["justify"] = "left"
+        if on_click is not None:
+            kw["cursor"] = "hand2"
         lbl = tk.Label(self.table, text=text, bg=bg, fg=fg,
                        font=font_mono(BODY_FONT) if mono else font_cjk(BODY_FONT),
                        anchor=anchor, padx=8, pady=3, **kw)
         lbl.grid(row=row, column=col, columnspan=span, sticky="ew")
+        if on_click is not None:
+            lbl.bind("<Button-1>", lambda _e, fn=on_click: fn())
+        return lbl
 
     def _header_row(self, row: int, tcp_label: str = "TCP") -> int:
         for col, name in enumerate(COLUMNS):
@@ -223,15 +244,14 @@ class NodeTestWindow:
         return f"{base} → {ip}"
 
     @staticmethod
-    def _tcp_text(r: nodetest.NodeResult | None) -> str:
+    def _tcp_text(r: nodetest.NodeResult | None, use_median: bool = False) -> str:
         if r is None:
             return "—"
         if r.tcp:
-            return f"{r.tcp_avg:g} ms"
+            val = r.tcp_med if use_median else r.tcp_avg
+            return f"{val:g} ms"
         if r.tcp_sent:
             return r.tcp_error or "失败"
-        if r.error:
-            return "—"
         return "—"
 
     @staticmethod
@@ -247,7 +267,16 @@ class NodeTestWindow:
         bg = ACCENT_SOFT if is_best else SURFACE
         fg = ACCENT if is_best else INK
         if done:
-            tail = "推荐" if is_best else (r.error or ("TCP 连不上" if not r.tcp and r.tcp_sent else ""))
+            bits = []
+            if is_best:
+                bits.append("推荐")
+            elif r.error:
+                bits.append(r.error)
+            elif not r.tcp and r.tcp_sent:
+                bits.append("TCP 连不上")
+            if r.ping_jitter is not None and r.ping_jitter >= 1:
+                bits.append(f"波动 {r.ping_jitter:g} ms")
+            tail = " · ".join(bits)
         else:
             tail = stage
         if done and r.proxy:
@@ -265,7 +294,7 @@ class NodeTestWindow:
         for col, value in enumerate(values):
             color = fg
             if col == 8 and not is_best:
-                color = UPDATE if done and value else MUTED
+                color = UPDATE if done and (r.error or (not r.tcp and r.tcp_sent)) else MUTED
             if col == 8 and done and r.proxy:
                 color = UPDATE
             wrap = addr_wrap if col == 1 else (note_wrap if col == 8 else 0)
@@ -273,40 +302,43 @@ class NodeTestWindow:
         return row + 1
 
     def _paint_gateway_row(self, row: int, g: rithmictest.GatewayResult,
-                           best: rithmictest.GatewayResult | None) -> int:
+                           best: rithmictest.GatewayResult | None, brokers_only: bool) -> int:
         b = g.broker
         is_best = g is best
         bg = ACCENT_SOFT if is_best else SURFACE
         fg = ACCENT if is_best else INK
         if b is None:
-            addr = "没有网关服务器地址"
-            ping = ("—", "—", "—", "—")
-            tcp = "—"
-            loss = "—"
+            addr, ping, tcp, loss = "没有网关服务器地址", ("—", "—", "—", "—"), "—", "—"
         else:
-            # 汇总行只写 host:port，IP 放到展开的地址行，避免长域名把列撑出窗口
             addr = f"{b.host}:{b.port}"
             if b.ping_sent:
                 ping = self._ping_cells(b)
                 loss = ping[3]
             else:
                 ping = ("—", "—", "—", "—")
-                # 无 ICMP 时这一列改显示网关服务器的 TCP 失败率，对应 ATAS 的“丢包”
                 loss = nodetest.fmt_pct(b.tcp_fail) if b.tcp_sent else "—"
                 if b.tcp_sent and b.tcp_fail:
                     loss = f"失败 {loss}"
                 elif b.tcp_sent:
                     loss = "0%"
-            tcp = self._tcp_text(b)
+            tcp = self._tcp_text(b, use_median=True)
             if b.error and not b.tcp_sent:
                 tcp = "DNS 失败" if "DNS" in (b.error or "") else "—"
                 loss = "—"
         tail_parts = []
         if is_best:
             tail_parts.append("推荐")
-        tail_parts.append(f"可达 {g.reachable}/{g.total}")
-        if g.fastest is not None:
-            tail_parts.append(f"最快 {nodetest.fmt_ms(g.fastest)}")
+        if g.feed_mode:
+            tail_parts.append(g.feed_mode)
+        if brokers_only:
+            if b is not None and b.tcp_jitter is not None and b.tcp_jitter >= 1:
+                tail_parts.append(f"波动 {b.tcp_jitter:g} ms")
+        else:
+            tail_parts.append(f"可达 {g.reachable}/{g.total}")
+            if g.fastest is not None:
+                tail_parts.append(f"最快 {nodetest.fmt_ms(g.fastest)}")
+            if b is not None and b.tcp_jitter is not None and b.tcp_jitter >= 1:
+                tail_parts.append(f"波动 {b.tcp_jitter:g} ms")
         if g.proxy:
             tail_parts.append("⚠ 可能被代理")
         elif g.score >= rithmictest.UNUSABLE and not is_best:
@@ -323,6 +355,7 @@ class NodeTestWindow:
         ]
         addr_wrap = uistate.scale(260, self.dpi)
         note_wrap = uistate.scale(220, self.dpi)
+        toggle = lambda name=g.name: self._toggle_gateway(name)
         for col, value in enumerate(values):
             color = fg
             if col == 8 and not is_best:
@@ -330,7 +363,7 @@ class NodeTestWindow:
             if col == 8 and g.proxy:
                 color = UPDATE
             wrap = addr_wrap if col == 1 else (note_wrap if col == 8 else 0)
-            self._cell(row, col, value, color, bg, mono=2 <= col <= 7, wrap=wrap)
+            self._cell(row, col, value, color, bg, mono=2 <= col <= 7, wrap=wrap, on_click=toggle)
         return row + 1
 
     def _paint_endpoint_row(self, row: int, e: rithmictest.Endpoint, r: nodetest.NodeResult) -> int:
@@ -348,7 +381,7 @@ class NodeTestWindow:
                 loss = f"失败 {nodetest.fmt_pct(r.tcp_fail)}" if r.tcp_fail else "0%"
             else:
                 loss = "—"
-        tcp = self._tcp_text(r)
+        tcp = self._tcp_text(r, use_median=True)
         if r.error:
             tcp = r.error if not r.tcp_sent else tcp
         tail = ""
@@ -358,6 +391,8 @@ class NodeTestWindow:
             tail = r.error
         elif r.tcp_sent and not r.tcp:
             tail = r.tcp_error or "TCP 连不上"
+        elif not r.tcp_sent:
+            tail = "快速模式未测"
         bad = bool(r.error or (r.tcp_sent and not r.tcp) or r.proxy)
         fg = UPDATE if bad else MUTED
         values = [name, addr, ping[0], ping[1], ping[2], loss, tcp, "", tail]
@@ -382,7 +417,7 @@ class NodeTestWindow:
             if col == 8 and not is_best:
                 color = UPDATE if bad else MUTED
             elif r.node.kind != "market" and not is_best and col != 8:
-                color = MUTED  # 合约表、登录口只作参考
+                color = MUTED
             wrap = addr_wrap if col == 1 else (note_wrap if col == 8 else 0)
             self._cell(row, col, value, color, bg, mono=2 <= col <= 7, wrap=wrap)
         return row + 1
@@ -390,6 +425,8 @@ class NodeTestWindow:
     def _paint_table(self) -> None:
         if self.closed:
             return
+        self._rprogress_lbl = None
+        self._dprogress_lbl = None
         for child in self.table.winfo_children():
             child.destroy()
         mode = self.running_mode or (self.mode.get() if self.mode is not None else "all")
@@ -419,15 +456,16 @@ class NodeTestWindow:
                 row = self._section_row(row, "Rithmic 网关")
             row = self._header_row(row, "TCP")
             if self.rreport is None:
-                msg = self.rprogress or "等待…"
-                self._cell(row, 0, msg, MUTED, SURFACE, span=len(COLUMNS))
+                self._rprogress_lbl = self._cell(row, 0, self.rprogress or "等待…", MUTED, SURFACE, span=len(COLUMNS))
                 row += 1
             else:
                 best = self.rreport.best
+                show_all = bool(self.show_all is not None and self.show_all.get())
                 for g in self.rreport.gateways:
-                    row = self._paint_gateway_row(row, g, best)
-                    if self.show_all.get():
-                        for e, r in g.endpoints:
+                    row = self._paint_gateway_row(row, g, best, self.rreport.brokers_only)
+                    if show_all or g.name in self._expanded:
+                        eps = [(e, r) for e, r in g.endpoints if (not self.rreport.brokers_only or r.tcp_sent or r.error)]
+                        for e, r in eps:
                             row = self._paint_endpoint_row(row, e, r)
 
         if show_dx:
@@ -435,7 +473,7 @@ class NodeTestWindow:
                 row = self._section_row(row, "dxFeed 服务器")
             row = self._header_row(row, "TCP/TLS")
             if self.dreport is None:
-                self._cell(row, 0, self.dprogress or "等待…", MUTED, SURFACE, span=len(COLUMNS))
+                self._dprogress_lbl = self._cell(row, 0, self.dprogress or "等待…", MUTED, SURFACE, span=len(COLUMNS))
                 row += 1
             else:
                 best = self.dreport.best
@@ -450,6 +488,7 @@ class NodeTestWindow:
             return
         mode = self.mode.get()
         self.running_mode = mode
+        self._expanded.clear()
         self._layout()
         try:
             self.config = self.tools["load_config"]()
@@ -457,12 +496,14 @@ class NodeTestWindow:
             diag.error("nodetest.config", exc)
             self.config = nodetest.Config(list(nodetest.DEFAULT_NODES))
         cfg = self.config
+        rfull = bool(self.rfull.get())
         parts = []
         if mode in ("atas", "all"):
             parts.append(f"ATAS 节点：ping {cfg.ping_count} 次 · TCP {cfg.tcp_count} 次 · 超时 {cfg.timeout_ms} ms")
         if mode in ("rithmic", "all"):
             ping = f" · ping {rithmictest.PING_COUNT} 次" if self.rping.get() else ""
-            parts.append(f"Rithmic 网关：每个地址 TCP {rithmictest.TCP_COUNT} 次{ping} · "
+            scope = "全部地址" if rfull else "仅网关服务器"
+            parts.append(f"Rithmic 网关（{scope}）：TCP {rithmictest.TCP_COUNT} 次{ping} · "
                          f"最多 {self.tools['workers']} 个并发")
         if mode in ("dxfeed", "all"):
             parts.append(f"dxFeed：HTTPS 测 TCP+TLS 握手 {dxfeedtest.TLS_COUNT} 次、6450 测 TCP {dxfeedtest.TCP_COUNT} 次 · "
@@ -480,19 +521,20 @@ class NodeTestWindow:
         self.notes.configure(text=cfg.warning)
         self.status.configure(text="测速中…", fg=MUTED)
         self.rerun.configure(state="disabled")
-        for b in (*self.mode_buttons, self.rping_box):
+        for b in (*self.mode_buttons, self.rping_box, self.rfull_box):
             b.configure(state="disabled")
         self._paint_table()
         self.cancel_event = threading.Event()
         self.events = queue.Queue()
-        args = (dict(self.tools), cfg, mode, self.rping.get(), self.cancel_event, self.events)
+        args = (dict(self.tools), cfg, mode, self.rping.get(), not rfull, self.cancel_event, self.events)
         self.thread = threading.Thread(target=NodeTestWindow._work, args=args, daemon=True)
         self.thread.start()
         if self.poll_id is None:
             self.poll_id = self.win.after(self.POLL_MS, self._poll)
 
     @staticmethod
-    def _work(tools: dict, cfg, mode: str, rping: bool, cancel: threading.Event, events: queue.Queue) -> None:
+    def _work(tools: dict, cfg, mode: str, rping: bool, brokers_only: bool,
+              cancel: threading.Event, events: queue.Queue) -> None:
         try:
             if mode in ("atas", "all"):
                 pinger = None
@@ -515,6 +557,7 @@ class NodeTestWindow:
                 rreport = rithmictest.run(
                     tools["gateways"], rprogress, cancel, tools["connect"], tools["resolver"],
                     tools["make_pinger"] if rping else None, workers=tools["workers"],
+                    brokers_only=brokers_only,
                 )
                 events.put(("rithmic", rreport))
             if mode in ("dxfeed", "all") and not cancel.is_set():
@@ -535,13 +578,13 @@ class NodeTestWindow:
         self.poll_id = None
         if self.closed:
             return
-        changed = False
+        rebuild = False
         try:
             while True:
                 event = self.events.get_nowait()
                 kind = event[0]
                 if kind == "progress":
-                    changed = True
+                    rebuild = True
                     _, index, result, stage = event
                     if index < len(self.rows):
                         self.rows[index] = result
@@ -549,33 +592,40 @@ class NodeTestWindow:
                         done = sum(1 for s in self.stages if s in ("完成", "失败"))
                         self.status.configure(text=f"测速中… {result.name} {stage}（{done}/{len(self.rows)}）")
                 elif kind == "atas":
-                    changed = True
+                    rebuild = True
                     self._show_atas(event[1])
                 elif kind == "rprogress":
-                    changed = True
                     _, done, total, text = event
                     self.rprogress = f"Rithmic 测速中… {done}/{total}  {text}"
                     self.status.configure(text=f"Rithmic 测速中…（{done}/{total}）")
+                    # 1.0.11：原地更新进度文字，不再每 100ms 销毁重建整张表格
+                    if self._rprogress_lbl is not None and self._rprogress_lbl.winfo_exists():
+                        self._rprogress_lbl.configure(text=self.rprogress)
+                    else:
+                        rebuild = True
                 elif kind == "rithmic":
-                    changed = True
+                    rebuild = True
                     self.rreport = event[1]
                 elif kind == "dprogress":
-                    changed = True
                     _, done, total, text = event
                     self.dprogress = f"dxFeed 测速中… {done}/{total}  {text}"
                     self.status.configure(text=f"dxFeed 测速中…（{done}/{total}）")
+                    if self._dprogress_lbl is not None and self._dprogress_lbl.winfo_exists():
+                        self._dprogress_lbl.configure(text=self.dprogress)
+                    else:
+                        rebuild = True
                 elif kind == "dxfeed":
-                    changed = True
+                    rebuild = True
                     self.dreport = event[1]
                 elif kind == "done":
-                    changed = True
+                    rebuild = True
                     self._finish()
                 else:
                     self.status.configure(text=f"测速出错：{event[1]}", fg=UPDATE)
                     self._unlock()
         except queue.Empty:
             pass
-        if changed and not self.closed:
+        if rebuild and not self.closed:
             self._paint_table()
             self._paint_summary()
         running = self.thread is not None and self.thread.is_alive()
@@ -621,7 +671,7 @@ class NodeTestWindow:
 
     def _unlock(self) -> None:
         self.rerun.configure(state="normal")
-        for b in (*self.mode_buttons, self.rping_box):
+        for b in (*self.mode_buttons, self.rping_box, self.rfull_box):
             b.configure(state="normal")
         self.running_mode = ""
 
@@ -659,7 +709,7 @@ class NodeTestWindow:
             self.win.destroy()
         except tk.TclError:
             pass
-        self.mode = self.rping = self.show_all = None
+        self.mode = self.rping = self.rfull = self.show_all = None
 
     def lift(self) -> None:
         try:
@@ -672,12 +722,10 @@ class NodeTestWindow:
     def table_text(self) -> list[list[str]]:
         """表格当前显示的文字（测试用）。含分区标题行（只有第 0 列有字）。"""
         grid: dict[tuple[int, int], str] = {}
-        spans: dict[tuple[int, int], int] = {}
         for child in self.table.winfo_children():
             info = child.grid_info()
             r, c = int(info["row"]), int(info["column"])
             grid[(r, c)] = child.cget("text")
-            spans[(r, c)] = int(info.get("columnspan") or 1)
         rows = max((r for r, _ in grid), default=-1) + 1
         out = []
         for r in range(rows):
@@ -707,17 +755,12 @@ class NodeTestWindow:
             if name in COLUMNS or name == "TCP" or name.startswith("TCP "):
                 continue
             if not in_rith:
-                # 分区标题之后才算；纯 rithmic 模式没有分区
                 continue
             if not name and not any(row):
                 continue
-            # 表头行：第一列是“节点”
             if name == "节点":
                 continue
-            addr = row[1]
-            score = row[7]
-            tcp = row[6]
-            note = row[8]
+            addr, score, tcp, note = row[1], row[7], row[6], row[8]
             if name.startswith("  "):
                 lines.append(f"{name.strip()} {addr}  {tcp}{('  ' + note) if note else ''}".rstrip())
             else:

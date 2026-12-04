@@ -24,7 +24,7 @@ def write_live(path, market, state="ok", seq=1, age=0, orders="", feed="", last=
     base = f"2026-01-05 12:00:00.000\t{market}\t{orders}\t{state}\t{seq}\t{age}"
     if feed or last or peak:
         base += f"\t{feed}\t{last}\t{peak}"
-    path.write_text(base + "\n")
+    path.write_text(base + "\n", encoding="utf-8")
 
 
 def test_empty_tree(tree):
@@ -172,7 +172,7 @@ def write_live_rows(path, rows, seq=1):
     text = "".join(
         f"2026-01-05 12:00:00.000\t{market}\t\tok\t{seq}\t0\t{feed}\t\t\n" for market, feed in rows
     )
-    path.write_text(text)
+    path.write_text(text, encoding="utf-8")
 
 
 def test_dual_sources_both_shown(tree):
@@ -208,13 +208,11 @@ def test_rithmic_down_keeps_dxfeed_source(tree):
     text = login_block() + alert("MarketData", "ConnectionClosed", stamp="2026-01-05 10:00:00")
     (tree.rlog / "rlogs_20260105090000.000").write_text(text)
     col = make(tree)
-    # 主读数是 Rithmic，但它断了：改用 dxFeed
     write_live_rows(tree.live, [(108, "dxFeed prop Data"), (571, "Rithmic[Apex]")])
     snap = col.poll()
     assert snap["latency_source"] == "live" and snap["median"] == 108
     assert [s["kind"] for s in snap["sources"]] == ["dxFeed"]
     assert not snap["live_market_down"]
-    # 只剩 Rithmic 时照旧拦下
     write_live_rows(tree.live, [(571, "Rithmic[Apex]")], seq=2)
     snap = col.poll()
     assert snap["latency_source"] != "live" and snap["live_market_down"]
@@ -248,7 +246,6 @@ def test_scanning_heartbeat_drops_stale_live_value(tree):
     write_live(tree.live, "", state="scanning", seq=2)
     snap = col.poll()
     assert snap["latency_source"] != "live" and snap["probe_state"] == "scanning"
-    # 回退日志时也不是 120
     assert snap["median"] != 120
 
 
@@ -266,3 +263,29 @@ def test_dual_source_after_rithmic_gone_does_not_keep_old_rithmic(tree):
     assert [s["kind"] for s in snap["sources"]] == ["dxFeed"]
     assert all(s["kind"] != "Rithmic" for s in snap["sources"])
 
+
+def test_rolling_stats_bucketed_per_source_and_ignores_dropped_rithmic(tree):
+    """1.0.11：近 5 分钟统计按源分桶；被 rithmic_down 丢弃的 Rithmic 样本不得污染 dxFeed 统计。"""
+    text = login_block() + alert("MarketData", "ConnectionClosed", stamp="2026-01-05 10:00:00")
+    (tree.rlog / "rlogs_20260105090000.000").write_text(text)
+    clock = Clock()
+    col = make(tree, clock)
+    for seq, val in enumerate([100, 102, 104, 106, 108, 110], start=1):
+        write_live_rows(tree.live, [(val, "dxFeed prop Data"), (999, "Rithmic[Apex]")], seq=seq)
+        clock.t += 1
+        snap = col.poll()
+    assert snap["stats"] is not None
+    assert snap["stats"]["max"] == 110 and snap["stats"]["p50"] in (104, 106)
+    assert snap["dxfeed_only"] is True
+
+
+def test_dxfeed_only_session_does_not_inherit_old_rithmic_start(tree):
+    """1.0.11：纯 dxFeed 会话独立计时，不沿用几天前的旧 Rithmic rlog 会话起点。"""
+    old = tree.rlog / "rlogs_20260101090000.000"
+    old.write_text(login_block() + alert("MarketData", "ConnectionClosed", stamp="2026-01-01 10:00:00"))
+    now = datetime(2026, 1, 5, 14, 30, 0)
+    col = make(tree, now=lambda: now)
+    write_live_rows(tree.live, [(95, "dxFeed prop Data")], seq=1)
+    snap = col.poll()
+    assert snap["dxfeed_only"] is True
+    assert snap["latency_started"] == "2026-01-05 14:30:00"

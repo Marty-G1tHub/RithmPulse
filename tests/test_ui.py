@@ -1,21 +1,20 @@
-"""1.0.1 界面小问题：滚轮分派、详情页滚动位置保留、左侧列表固定、窗口位置恢复。"""
+"""1.0.1–1.0.11 界面测试：滚轮、刷新、节点测速、dxFeed-only、快速模式与按网关展开。"""
 import gc
+import threading
 
 import pytest
 
 import uistate
 
-# ---------- 纯逻辑（任何平台都跑） ----------
-
 
 def test_wheel_mouse_notch():
-    assert uistate.wheel_steps(0, -120) == (3, 0)  # 向下一格 = 往下滚 3 行
+    assert uistate.wheel_steps(0, -120) == (3, 0)
     assert uistate.wheel_steps(0, 240) == (-6, 0)
 
 
 def test_wheel_touchpad_accumulates():
     pending, total = 0, 0
-    for _ in range(15):  # 精确式触摸板：每次 -8，凑满 120 才滚
+    for _ in range(15):
         lines, pending = uistate.wheel_steps(pending, -8)
         total += lines
     assert total == 3 and pending == 0
@@ -40,12 +39,9 @@ def test_scale_and_row_height():
 def test_restore_geometry():
     mons = [(0, 0, 1920, 1080)]
     assert uistate.restore_geometry("1000x700+100+50", (760, 520), (1920, 1080), mons) == "1000x700+100+50"
-    # 副屏拔掉后坐标在屏幕外：只恢复大小
     assert uistate.restore_geometry("1000x700+2500+50", (760, 520), (1920, 1080), mons) == "1000x700"
-    # 左侧副屏（负坐标）还在时照常恢复
     two = [*mons, (-1920, 0, 0, 1080)]
     assert uistate.restore_geometry("1000x700+-1500+50", (760, 520), (1920, 1080), two) == "1000x700+-1500+50"
-    # 太小的放大到最小尺寸，太大的收回到屏幕
     assert uistate.restore_geometry("100x100+10+10", (760, 520), (1920, 1080), mons) == "760x520+10+10"
     assert uistate.restore_geometry("5000x3000+0+0", (760, 520), (1920, 1080), mons) == "1920x1080+0+0"
     assert uistate.restore_geometry("garbage", (760, 520), (1920, 1080), mons) is None
@@ -70,8 +66,6 @@ def test_page_changes():
     assert watch.page_changes(old, old[:2]) is None
 
 
-# ---------- 需要 Tk 显示的界面测试 ----------
-
 tk = pytest.importorskip("tkinter")
 
 
@@ -84,7 +78,7 @@ def app():
     except tk.TclError:
         pytest.skip("no display")
     application = watch.WatchApp(root)
-    root.minsize(1, 1)  # 测试里要把窗口压矮，Windows 上 minsize 会拦住
+    root.minsize(1, 1)
     root.geometry("900x600+0+0")
     root.update()
     yield application
@@ -94,7 +88,6 @@ def app():
         win.thread.join(timeout=5)
     root.destroy()
     del application, root, win
-    # 每个测试都新建一个 Tk；在主线程里回收掉，免得循环垃圾回收碰巧在测速的工作线程里析构 Tcl 解释器
     gc.collect()
 
 
@@ -119,7 +112,7 @@ def _point_at(app, widget):
     root.event_generate("<Motion>", warp=True, x=x, y=y)
     root.update()
     under = root.winfo_containing(*root.winfo_pointerxy())
-    if under is not widget:  # 无桌面的 CI 上指针可能移不过去
+    if under is not widget:
         pytest.skip("pointer warp not available")
 
 
@@ -129,13 +122,13 @@ class _Wheel:
 
 
 def test_list_never_scrolls(app):
-    app.root.geometry("900x420")  # 列表比 4 行矮
+    app.root.geometry("900x420")
     app.root.update()
     app._paint_list()
     _point_at(app, app.list)
     for _ in range(5):
         assert app._wheel(_Wheel(-120)) == "break"
-        app.list.yview_scroll(1, "units")  # 即使有人直接滚，也无处可滚
+        app.list.yview_scroll(1, "units")
     app.root.update()
     assert app.list.canvasy(0) <= 0
     assert app.list.yview()[0] == 0.0
@@ -149,8 +142,8 @@ def test_page_scroll_kept_on_refresh(app):
     app.page_body.yview_moveto(1.0)
     app.root.update()
     before = app.page_body.yview()[0]
-    assert before > 0  # 内容确实比可视区长
-    for median in range(101, 110):  # 每秒刷新延迟
+    assert before > 0
+    for median in range(101, 110):
         app.snap = _long_snapshot(median)
         app._paint()
         app.root.update()
@@ -161,7 +154,7 @@ def test_page_scroll_kept_on_refresh(app):
 def test_text_selection_survives_refresh(app):
     app.snap = _long_snapshot(100)
     app._paint()
-    app.page_body.tag_add("sel", "end-3l", "end-1c")  # 选中最后的“已订阅”
+    app.page_body.tag_add("sel", "end-3l", "end-1c")
     app.snap = _long_snapshot(200)
     app._paint()
     assert app.page_body.tag_ranges("sel")
@@ -208,7 +201,7 @@ def test_window_state_and_restore(tmp_path):
     except tk.TclError:
         pytest.skip("no display")
     try:
-        app = watch.WatchApp(root, {"selected": 99, "geometry": 5})  # 坏数据不影响启动
+        app = watch.WatchApp(root, {"selected": 99, "geometry": 5})
         assert app.selected == 0
         app.cancel()
     finally:
@@ -216,7 +209,6 @@ def test_window_state_and_restore(tmp_path):
 
 
 def test_real_wheel_events(app):
-    """真实的 <MouseWheel> 事件：详情栏滚 3 行（不被 Text 默认绑定再滚一遍），列表不动。"""
     app.root.geometry("900x420")
     app.snap = _long_snapshot()
     app._paint()
@@ -230,11 +222,10 @@ def test_real_wheel_events(app):
         app.list.event_generate("<MouseWheel>", delta=-120, x=20, y=20)
     app.root.update()
     assert app.list.canvasy(0) <= 0
-    assert app.page_body.index("@0,0") == "4.0"  # 指针在列表上时详情也不动
+    assert app.page_body.index("@0,0") == "4.0"
 
 
 def test_footer_states_reason_first(app):
-    """1.0.3：回退到日志时，底栏最前面写明实时延迟读不到的原因，详情页给完整说明。"""
     import reasons
 
     snap = _long_snapshot()
@@ -288,7 +279,7 @@ def _fake_tls(ip, port, server_name):
     return DX_TLS.get(ip, (None, None, "超时"))
 
 
-def _node_tools(slow=None, saved=None, mode="atas", gateways=None, dns=None):
+def _node_tools(slow=None, saved=None, mode="atas", gateways=None, dns=None, rithmic_full=False):
     import nodetest
 
     table = {"51.178.130.10": (20.0, 21.0), "142.132.201.231": (30.0, 31.0), "65.21.32.251": (10.0, 0.5),
@@ -328,6 +319,7 @@ def _node_tools(slow=None, saved=None, mode="atas", gateways=None, dns=None):
         "mode": mode,
         "gateways": gateways if gateways is not None else _fake_gateways()[0],
         "workers": 4,
+        "rithmic_full": rithmic_full,
     }
 
 
@@ -336,7 +328,6 @@ def _done(win):
 
 
 def test_nodetest_window_runs_in_background_and_recommends(app):
-    """1.0.4：节点测速在后台线程里跑，完成后按评分排序、高亮推荐节点、提示代理干扰，详情页记下结果。"""
     from theme import ACCENT_SOFT
 
     app.nodetest_tools = _node_tools()
@@ -345,11 +336,9 @@ def test_nodetest_window_runs_in_background_and_recommends(app):
     assert win is not None and win.thread is not None
     assert _wait(app, lambda: _done(win))
     assert win.scroll.winfo_ismapped()
-    # 1.0.6：共用一张表；只测 ATAS 时表里没有 Rithmic 分区
     assert "Rithmic 网关" not in [r[0] for r in win.table_text()]
     rows = win.table_text()
     assert rows[0][:2] == ["节点", "地址"] and rows[0][6] == "TCP 6450"
-    # R2 的 TCP 0.5 ms 虽然评分最低，也照算；但会标出可能被代理干扰
     assert [r[0] for r in rows[1:]] == ["R2", "F2", "E2", "T2"]
     assert rows[1][8].startswith("推荐") and "可能被代理" in rows[1][8]
     assert rows[2][2:8] == ["20", "20", "20", "0%", "21 ms", "22.1"]
@@ -370,21 +359,18 @@ def test_nodetest_window_runs_in_background_and_recommends(app):
 
 
 def test_nodetest_window_is_cancelled_on_close(app):
-    import threading
-
     slow = threading.Event()
     saved = []
     app.nodetest_tools = _node_tools(slow=slow, saved=saved, mode="all")
-    # Windows 上没有焦点时 event_generate 合成的按键不会送达，这里只检查绑定，再直接调用
     assert app.root.bind("<Control-t>") and app.root.bind("<Control-T>")
     app.open_nodetest()
     win = app.nodewin
     assert win is not None
     assert _wait(app, lambda: any(s.startswith("ping") for s in win.stages))
     assert str(win.rerun.cget("state")) == "disabled"
-    app.open_nodetest()  # 再按一次只是提到前面，不会再开一个
+    app.open_nodetest()
     assert app.nodewin is win
-    app.cancel()  # 关主窗口
+    app.cancel()
     assert win.closed and win.cancel_event.is_set()
     win.thread.join(timeout=3)
     assert not win.thread.is_alive()
@@ -392,11 +378,10 @@ def test_nodetest_window_is_cancelled_on_close(app):
 
 
 def test_nodetest_all_mode_runs_atas_then_rithmic_gateways(app):
-    """1.0.5：“全部”先测 ATAS 节点，再并发测 Rithmic 网关；按网关分组，推荐网关服务器最快的网关。"""
     import nodetest
 
     saved = []
-    app.nodetest_tools = _node_tools(saved=saved, mode="all")
+    app.nodetest_tools = _node_tools(saved=saved, mode="all", rithmic_full=True)
     app.open_nodetest()
     win = app.nodewin
     assert _wait(app, lambda: _done(win))
@@ -404,8 +389,7 @@ def test_nodetest_all_mode_runs_atas_then_rithmic_gateways(app):
     assert win.scroll.winfo_ismapped()
     rows = win.table_text()
     names = [r[0] for r in rows]
-    assert "ATAS 节点" in names and "Rithmic 网关" in names
-    # Rithmic 区：Beta 评分 25 排第一，可达 2/3；默认不展开每个地址
+    assert "ATAS 节点" in names and "Rithmic 网关" in names and "dxFeed 服务器" in names
     rith_start = names.index("Rithmic 网关")
     rith_rows = [r for r in rows[rith_start + 1:] if r[0] and r[0] != "节点"]
     assert rith_rows[0][0] == "Beta" and rith_rows[0][7] == "25" and "可达 2/3" in rith_rows[0][8]
@@ -421,21 +405,18 @@ def test_nodetest_all_mode_runs_atas_then_rithmic_gateways(app):
     best = win.best.cget("text")
     assert "推荐节点：R2（65.21.32.251）" in best and "推荐 Rithmic 网关：Beta（ritpz90002.rithmic.com:63100）" in best
     assert "DNS 解析失败：ritpz90009.rithmic.com" in win.notes.cget("text")
-    assert len(saved) == 1 and saved[0][0] is win.report and saved[0][1] is win.rreport
-    # 1.0.7：全部模式第三段是 dxFeed 服务器，推荐最快的行情口；IPF / Auth 不参与推荐
-    assert "dxFeed 服务器" in names and saved[0][2] is win.dreport
+    assert len(saved) == 1 and saved[0][0] is win.report and saved[0][1] is win.rreport and saved[0][2] is win.dreport
     dx_start = names.index("dxFeed 服务器")
     dx_rows = [r for r in rows[dx_start + 1:] if r[0] and r[0] != "节点"]
     assert dx_rows[0][0] == "dxLink RT" and dx_rows[0][6] == "TLS 500 ms" and dx_rows[0][8].startswith("推荐")
     ttp = next(r for r in dx_rows if r[0] == "TTP HTTPS")
     assert ttp[7] == "不推荐" and "TLS 被对端重置" in ttp[8]
     assert "推荐 dxFeed 行情口：dxLink RT（get-prod-dxlink-rt.dxfeed.com:443）" in best
-    assert "dxFeed：get-prod-dxlink-rt.dxfeed.com:443 TLS 握手平均 500 ms" in win.reason.cget("text")
+    assert "dxFeed：get-prod-dxlink-rt.dxfeed.com:443 TLS 握手中位 500 ms" in win.reason.cget("text")
     assert "Auth 连不上" in win.notes.cget("text")
     body = app.page_body.get("1.0", "end")
     assert "推荐 R2（65.21.32.251）" in body and "Rithmic 推荐网关 Beta" in body and "dxFeed 推荐 dxLink RT" in body
     assert str(win.mode_buttons[0].cget("state")) == "normal"
-    # 只测 Rithmic：表格收起，ATAS 的上次结果保留
     win.mode.set("rithmic")
     win._mode_changed()
     win.start()
@@ -449,8 +430,21 @@ def test_nodetest_all_mode_runs_atas_then_rithmic_gateways(app):
     win.close()
 
 
+def test_nodetest_rithmic_fast_mode_and_click_expand(app):
+    app.nodetest_tools = _node_tools(mode="rithmic", rithmic_full=False)
+    app.open_nodetest()
+    win = app.nodewin
+    assert _wait(app, lambda: _done(win))
+    assert win.rreport.brokers_only is True and win.rreport.targets == 2
+    assert "快速模式" in win.reason.cget("text")
+    win._toggle_gateway("Beta")
+    flat = " | ".join(c for r in win.table_text() for c in r)
+    assert "ritpz90002.rithmic.com:63100 → 203.0.113.2" in flat
+    assert "ritpz90001.rithmic.com:63100 → 203.0.113.1" not in flat
+    win.close()
+
+
 def test_nodetest_rithmic_fake_ip_is_flagged(app):
-    """解析到 198.18.0.0/15（fake-ip）的 Rithmic 域名要标出来，提示关 TUN 或设直连。"""
     dns = {"ritpz90001.rithmic.com": "198.18.0.7", "ritpz90002.rithmic.com": "203.0.113.2",
            "ritpz01004.01.rithmic.com": "203.0.113.3", "ritpz90009.rithmic.com": "203.0.113.3"}
     app.nodetest_tools = _node_tools(mode="rithmic", dns=dns)
@@ -470,7 +464,6 @@ def test_nodetest_rithmic_fake_ip_is_flagged(app):
 
 
 def test_nodetest_dxfeed_mode_only_tests_dxfeed(app):
-    """1.0.7：只测 dxFeed 时不测 ATAS 节点和 Rithmic 网关，结果单独保存。"""
     saved = []
     app.nodetest_tools = _node_tools(saved=saved, mode="dxfeed")
     app.open_nodetest()
@@ -487,7 +480,6 @@ def test_nodetest_dxfeed_mode_only_tests_dxfeed(app):
 
 
 def test_latency_feed_shown_next_to_latency(app):
-    """1.0.7：延迟旁和详情里标出行情源；没有带名字的延迟记录时显示未知。"""
     import watch
 
     snap = watch.blank_snapshot()
@@ -506,7 +498,6 @@ def test_latency_feed_shown_next_to_latency(app):
 
 
 def test_live_last_peak_shown(app):
-    """1.0.8：实时延迟有 last/peak 时主区与详情都展示。"""
     import watch
 
     snap = watch.blank_snapshot()
@@ -526,7 +517,6 @@ def test_live_last_peak_shown(app):
 
 
 def test_dual_sources_shown(app):
-    """1.0.9：两个行情源并排显示，详情页逐源列出完整名字。"""
     import watch
 
     snap = watch.blank_snapshot()
@@ -547,7 +537,6 @@ def test_dual_sources_shown(app):
 
 
 def test_unnamed_source_shows_unknown(app):
-    """认不出名字的源显示“未知”，不显示 AX。"""
     import watch
 
     snap = watch.blank_snapshot()
@@ -566,7 +555,6 @@ def test_unnamed_source_shows_unknown(app):
 
 
 def test_single_source_caption_unchanged(app):
-    """只有一个源时仍是“dxFeed 延迟”加数值。"""
     import watch
 
     snap = watch.blank_snapshot()
@@ -579,3 +567,17 @@ def test_single_source_caption_unchanged(app):
     app._paint()
     assert app.lat_caption.cget("text") == "dxFeed 延迟"
     assert app.lat_value.cget("text") == "109 ms"
+
+
+def test_dxfeed_only_status_word(app):
+    import watch
+
+    snap = watch.blank_snapshot()
+    snap.update(
+        median=95, latency_source="live", latency_feed="dxFeed prop Data", latency_feed_kind="dxFeed",
+        dxfeed_only=True,
+        sources=[{"feed": "dxFeed prop Data", "kind": "dxFeed", "market": 95, "last": None, "peak": None}],
+    )
+    app.snap = snap
+    app._paint()
+    assert app.status_word.cget("text") == "dxFeed 已连接"

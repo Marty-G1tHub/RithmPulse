@@ -1,4 +1,4 @@
-"""1.0.7：dxFeed 服务器测速（TCP + TLS 握手计时，不订阅、不发应用数据）。"""
+"""1.0.7–1.0.11：dxFeed 服务器测速（TCP + TLS 握手计时，中位数抗尖峰，1-RTT 跨协议同口径排名）。"""
 import socket
 import threading
 from datetime import datetime
@@ -50,16 +50,32 @@ def test_scoring_and_recommendation():
     rep = _run({"198.51.100.1": (200.0, 500.0, ""), "198.51.100.4": (150.0, 380.0, ""),
                 "198.51.100.2": (100.0, 300.0, ""), "198.51.100.3": (100.0, 300.0, "")})
     names = [r.name for r in rep.results]
-    # 行情口按评分排在前面，合约表 / 登录口在后
     assert names[:3] == ["TTP HTTPS", "dxLink RT", "TTP FRA 6450"] and set(names[3:]) == {"IPF", "Auth"}
     best = rep.best
-    assert best.name == "TTP HTTPS" and best.score == 380.0  # IPF 更快但不是行情口
-    assert "TLS 握手平均 380 ms（TCP 150 ms）" in rep.reason()
+    assert best.name == "TTP HTTPS" and best.score == 380.0
+    assert "TLS 握手中位 380 ms（TCP 150 ms）" in rep.reason()
     six = next(r for r in rep.results if r.port == 6450)
     assert six.score == dxfeedtest.UNUSABLE and dxfeedtest.fmt_score(six) == "不可用"
     s = rep.summary()
     assert s["best"] == "TTP HTTPS" and s["best_host"] == "trading-dxfeed.thetradingpit.com:443"
     assert s["when"] == "2026-11-05 09:30:00" and len(s["rows"]) == 5
+
+
+def test_median_rejects_cold_start_spike_and_reports_jitter():
+    """1.0.11：单次冷启动尖峰不拉偏评分，同时展示波动。"""
+    samples = iter([(450.0, 900.0, ""), (150.0, 380.0, ""), (155.0, 390.0, "")])
+
+    def tls(ip, port, name):
+        if ip == "198.51.100.4":
+            return next(samples)
+        return (200.0, 500.0, "")
+
+    rep = dxfeedtest.run(resolver=_resolver(DNS), tls=tls, connect=lambda *a: (None, "超时"), now=NOW)
+    ttp = next(r for r in rep.results if r.name == "TTP HTTPS")
+    assert ttp.tls_med == 390.0 and ttp.tls_jitter == 520.0
+    assert rep.best is ttp
+    cells = dxfeedtest.row_cells(ttp, rep.best)
+    assert "波动 520 ms" in cells[8]
 
 
 def test_partial_failure_and_tls_reset():
@@ -81,15 +97,17 @@ def test_partial_failure_and_tls_reset():
     assert "Auth 连不上" in notes
 
 
-def test_tcp_only_6450_behind_proxy_is_not_recommended():
+def test_tcp_only_6450_apples_to_apples_1rtt_and_proxy():
+    """1.0.11：6450 被代理接住时不参与推荐；直连时与 443 按 1-RTT TCP 中位数同口径比较。"""
     rep = _run({"198.51.100.1": (200.0, 500.0, "")}, {"54.93.62.212": 1.1})
     six = next(r for r in rep.results if r.port == 6450)
     assert six.proxy and not six.eligible
     assert rep.best.name == "dxLink RT"
     assert any("只测 TCP" in n for n in rep.notes())
-    # 直连时 6450 能被推荐，原因里说明两种评分口径不同
     rep = _run({"198.51.100.1": (200.0, 500.0, "")}, {"54.93.62.212": 230.0})
-    assert rep.best.port == 6450 and "6450 按 TCP（1 个往返）评分" in rep.reason()
+    assert rep.best.name == "dxLink RT" and "按 1-RTT TCP 中位数同口径比较" in rep.reason()
+    rep = _run({"198.51.100.1": (250.0, 550.0, "")}, {"54.93.62.212": 180.0})
+    assert rep.best.port == 6450 and "按 1-RTT TCP 中位数同口径比较" in rep.reason()
 
 
 def test_fake_ip_is_flagged_but_tls_still_counts():
@@ -128,11 +146,10 @@ def test_dns_failure_and_cancel():
 def test_progress_is_reported():
     seen = []
     _run({"198.51.100.1": (200.0, 500.0, "")}, progress=lambda n, t, s: seen.append((n, t)))
-    assert seen and seen[-1][0] == seen[-1][1] == 5 + 5  # 5 个主机名（含 6450 的 IP）+ 5 个地址
+    assert seen and seen[-1][0] == seen[-1][1] == 5 + 5
 
 
 def test_real_tls_against_closing_server_fails_cleanly():
-    """真实套接字：对端接受连接后立刻关掉，TCP 有时间、TLS 记为失败，不抛异常。"""
     srv = socket.socket()
     srv.bind(("127.0.0.1", 0))
     srv.listen(4)
@@ -153,7 +170,6 @@ def test_real_tls_against_closing_server_fails_cleanly():
     finally:
         srv.close()
     assert tcp_ms is not None and tls_ms is None and err
-    # 没有监听的端口：被拒绝，两个时间都是 None
     tcp_ms, tls_ms, err = dxfeedtest.tls_connect_ms("127.0.0.1", port, "localhost", 2000, 3000)
     assert tcp_ms is None and tls_ms is None and err
 
@@ -167,7 +183,6 @@ def test_last_result_keeps_all_three_sections():
     nodetest.save_last(dxfeed=rep)
     loaded = nodetest.load_last()
     assert loaded["dxfeed"]["best"] == "dxLink RT"
-    # 之后只测 ATAS，dxFeed 段保留
     atas = nodetest.Report([], "ping", "2026-11-05 09:40:00")
     merged = nodetest.merge_last(loaded, atas)
     assert merged["dxfeed"]["best"] == "dxLink RT"

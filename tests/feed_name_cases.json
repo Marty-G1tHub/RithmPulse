@@ -1,0 +1,36 @@
+{
+  "keywords": ["dxfeed", "rithmic", "thetradingpit", "prop data"],
+  "accept": [
+    "dxFeed prop Data",
+    "Rithmic[Apex]",
+    "TheTradingPit dxFeed",
+    "Rithmic",
+    "Prop Data feed",
+    "Rithmic Paper Trading",
+    "Rithmic 实盘"
+  ],
+  "reject": [
+    "AX",
+    "ax",
+    "",
+    "  ",
+    "dx",
+    "A1B2",
+    "Id",
+    "OFT.DxFeed.DxFeedConnector",
+    "OFT.Platform.Managers.Connections.ConnectorLatencyAdapter",
+    "LatencyValue<Double>",
+    "dxFeed latency manager",
+    "get-prod-dxlink-rt.dxfeed.com",
+    "wss://demo.dxfeed.com/webservice",
+    "C:\\ATAS\\Rithmic.dll"
+  ],
+  "kinds": {
+    "TheTradingPit dxFeed": "dxFeed",
+    "dxFeed prop Data": "dxFeed",
+    "prop Data": "dxFeed",
+    "Rithmic[Apex]": "Rithmic",
+    "Rithmic": "Rithmic",
+    "Rithmic 实盘": "Rithmic"
+  }
+}

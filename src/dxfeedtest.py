@@ -1,18 +1,10 @@
-"""dxFeed 服务器测速（1.0.7）：对内置的 dxFeed 地址测 DNS + TCP + TLS 握手。
+"""dxFeed 服务器测速（1.0.7 起；1.0.11 改中位数抗尖峰 + 抖动显示 + 跨协议 1-RTT 同口径推荐）。
 
 地址在 dxfeed_nodes.py（编进 exe，不读外部配置）。只测握手：不发 HTTP 请求，不登录，不订阅 WebSocket / API。
-
-做法：
-- 每个域名只解析一次 DNS（IPv4），DNS 时间不算进 TCP / TLS。
-- HTTPS 口（443）每次：TCP 握手 → TLS 握手（SNI = 主机名），记两个时间。TLS 时间从开始连接算到握手完成，
-  与 curl 的 time_appconnect 一样，包含 TCP 那一段。只是计时，不校验证书（不交换任何数据）。
-- 6450 口只测 TCP 握手。
-- 有界并发：最多 WORKERS 个地址同时测；每个地址自己的几次是串行的；cancel 置位后不再开始新的连接。
-- 评分（越低越好）：HTTPS 口 = TLS 平均 + TLS 失败率(%) × 20；6450 = TCP 平均 + TCP 失败率(%) × 20。
-  TCP 能连但 TLS 全失败：NO_TLS + TCP 平均（不推荐）；全都连不上：不可用。
-- 只在行情口（dxLink RT、TTP HTTPS、TTP FRA 6450）里推荐；合约表、登录口只显示。
-- 代理 / TUN：解析到 198.18.0.0/15（fake-ip）、连公网 IP 的 TCP 握手 < 2 ms、或 TCP 远小于 TLS 时标出。
-  这时 TCP 时间只到本机代理；TLS 握手要到真服务器，仍可参考。只测 TCP 的 6450 被标出时不参与推荐。
+1.0.11：
+- 评分改用中位数（tls_med / tcp_med + fail% × 20），拒绝单次冷启动尖峰拉偏；说明列展示抖动。
+- 当 443（2-RTT TLS）与 6450（1-RTT TCP）同时直连可用时，推荐排序按 1-RTT TCP 中位数 + 失败惩罚同口径比较，
+  避免 2-RTT 裸比 1-RTT 把更快的 HTTPS 行情口排在后面。
 只读建议，不改 ATAS、代理或路由的任何设置。
 """
 from __future__ import annotations
@@ -20,6 +12,7 @@ from __future__ import annotations
 import ipaddress
 import socket
 import ssl
+import statistics
 import threading
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
@@ -33,9 +26,9 @@ import nodetest
 WORKERS = 6
 TLS_COUNT = 3
 TCP_COUNT = 3
-CONNECT_TIMEOUT_MS = 6000  # 与 measure.cmd 的 curl --connect-timeout 6 一致
-TLS_TIMEOUT_MS = 8000      # 与 curl --max-time 8 一致：从开始连接到 TLS 握手完成
-TCP_TIMEOUT_MS = 3000      # 6450 只测 TCP；直连约 200–250 ms，经代理约 340–480 ms
+CONNECT_TIMEOUT_MS = 6000
+TLS_TIMEOUT_MS = 8000
+TCP_TIMEOUT_MS = 3000
 UNUSABLE = nodetest.UNUSABLE
 NO_TLS = 10000.0
 
@@ -79,6 +72,14 @@ class DxResult:
         return round(sum(xs) / len(xs), 1) if xs else None
 
     @staticmethod
+    def _med(xs: list[float]) -> float | None:
+        return round(statistics.median(xs), 1) if xs else None
+
+    @staticmethod
+    def _jitter(xs: list[float]) -> float | None:
+        return round(max(xs) - min(xs), 1) if len(xs) >= 2 else None
+
+    @staticmethod
     def _fail(sent: int, got: int) -> float:
         return round((sent - got) * 100.0 / sent, 1) if sent else 100.0
 
@@ -87,12 +88,28 @@ class DxResult:
         return self._avg(self.tcp)
 
     @property
+    def tcp_med(self) -> float | None:
+        return self._med(self.tcp)
+
+    @property
     def tcp_min(self) -> float | None:
         return round(min(self.tcp), 1) if self.tcp else None
 
     @property
+    def tcp_jitter(self) -> float | None:
+        return self._jitter(self.tcp)
+
+    @property
     def tls_avg(self) -> float | None:
         return self._avg(self.tls)
+
+    @property
+    def tls_med(self) -> float | None:
+        return self._med(self.tls)
+
+    @property
+    def tls_jitter(self) -> float | None:
+        return self._jitter(self.tls)
 
     @property
     def tcp_fail(self) -> float:
@@ -120,14 +137,26 @@ class DxResult:
 
 def score(r: DxResult) -> float:
     if r.node.method == "tls":
-        if r.tls:
-            return round(r.tls_avg + r.tls_fail * 20.0, 1)
-        if r.tcp:
-            return round(NO_TLS + r.tcp_avg, 1)
+        if r.tls and r.tls_med is not None:
+            return round(r.tls_med + r.tls_fail * 20.0, 1)
+        if r.tcp and r.tcp_med is not None:
+            return round(NO_TLS + r.tcp_med, 1)
         return UNUSABLE
-    if r.tcp:
-        return round(r.tcp_avg + r.tcp_fail * 20.0, 1)
+    if r.tcp and r.tcp_med is not None:
+        return round(r.tcp_med + r.tcp_fail * 20.0, 1)
     return UNUSABLE
+
+
+def _mixed_market_methods(results: list[DxResult]) -> bool:
+    methods = {r.node.method for r in results if r.eligible}
+    return len(methods) > 1
+
+
+def _rank_key(r: DxResult, mixed: bool) -> tuple[float, float]:
+    """跨协议（TLS 2-RTT vs TCP 1-RTT）同时直连可用时，按 1-RTT TCP 中位数 + 失败惩罚同口径排名。"""
+    if mixed and r.eligible and not r.proxy and r.tcp_med is not None:
+        return (round(r.tcp_med + r.fail * 20.0, 1), r.score)
+    return (r.score, r.score)
 
 
 def in_fake(ip: str) -> bool:
@@ -170,10 +199,7 @@ def tls_connect_ms(
     connect_timeout_ms: int = CONNECT_TIMEOUT_MS, timeout_ms: int = TLS_TIMEOUT_MS,
     clock: Callable[[], float] = time.perf_counter, context: ssl.SSLContext | None = None,
 ) -> tuple[float | None, float | None, str]:
-    """一次 TCP + TLS 握手。返回 (TCP 毫秒, TLS 毫秒, 错误)。TLS 毫秒从开始连接算起。
-
-    握手完成立即关闭，不发送应用数据。TCP 没连上时两个时间都是 None。
-    """
+    """一次 TCP + TLS 握手。返回 (TCP 毫秒, TLS 毫秒, 错误)。TLS 毫秒从开始连接算起。"""
     ctx = context or _context()
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.settimeout(connect_timeout_ms / 1000.0)
@@ -220,7 +246,10 @@ class DxReport:
     @property
     def best(self) -> DxResult | None:
         usable = [r for r in self.results if r.eligible]
-        return min(usable, key=lambda r: r.score) if usable else None
+        if not usable:
+            return None
+        mixed = _mixed_market_methods(self.results)
+        return min(usable, key=lambda r: _rank_key(r, mixed))
 
     @property
     def proxy_suspects(self) -> list[DxResult]:
@@ -235,13 +264,14 @@ class DxReport:
         if b is None:
             return "没有可用的 dxFeed 行情口：dxLink、TTP HTTPS、TTP 6450 都没测通。请检查网络、代理或防火墙。"
         if b.node.method == "tls":
-            text = (f"{b.host}:{b.port} TLS 握手平均 {b.tls_avg:g} ms（TCP {b.tcp_avg:g} ms），"
+            jitter = f"，波动 {b.tls_jitter:g} ms" if b.tls_jitter is not None and b.tls_jitter >= 1 else ""
+            text = (f"{b.host}:{b.port} TLS 握手中位 {b.tls_med:g} ms（TCP {b.tcp_med:g} ms{jitter}），"
                     f"失败 {nodetest.fmt_pct(b.tls_fail)}，评分 {b.score:g}")
         else:
-            text = f"{b.host}:{b.port} TCP 平均 {b.tcp_avg:g} ms，失败 {nodetest.fmt_pct(b.tcp_fail)}，评分 {b.score:g}"
-        others = [r for r in self.results if r.node.kind == "market" and r is not b]
-        if any(r.node.method != b.node.method and r.eligible for r in others):
-            text += "；HTTPS 口按 TLS（约 2 个往返）评分，6450 按 TCP（1 个往返）评分"
+            jitter = f"，波动 {b.tcp_jitter:g} ms" if b.tcp_jitter is not None and b.tcp_jitter >= 1 else ""
+            text = f"{b.host}:{b.port} TCP 中位 {b.tcp_med:g} ms{jitter}，失败 {nodetest.fmt_pct(b.tcp_fail)}，评分 {b.score:g}"
+        if _mixed_market_methods(self.results):
+            text += "；跨协议已按 1-RTT TCP 中位数同口径比较"
         return text
 
     def notes(self) -> list[str]:
@@ -280,7 +310,8 @@ class DxReport:
             "fake_ip": len(self.fake_ip_hosts),
             "rows": [
                 {"name": r.name, "host": f"{r.host}:{r.port}", "method": r.node.method, "score": r.score,
-                 "tls": r.tls_avg, "tcp": r.tcp_avg, "fail": r.fail}
+                 "tls": r.tls_med, "tcp": r.tcp_med, "jitter": r.tls_jitter if r.node.method == "tls" else r.tcp_jitter,
+                 "fail": r.fail}
                 for r in self.results
             ],
         }
@@ -306,15 +337,18 @@ def row_cells(r: DxResult, best: DxResult | None, show_ip: bool = False) -> list
     else:
         loss = f"失败 {nodetest.fmt_pct(r.fail)}" if r.fail else "0%"
         if r.node.method == "tls":
-            main = f"TLS {r.tls_avg:g} ms" if r.tls else ("TLS 失败" if r.tcp else (r.tcp_error or "连不上"))
+            main = f"TLS {r.tls_med:g} ms" if r.tls else ("TLS 失败" if r.tcp else (r.tcp_error or "连不上"))
         else:
-            main = f"TCP {r.tcp_avg:g} ms" if r.tcp else (r.tcp_error or "连不上")
+            main = f"TCP {r.tcp_med:g} ms" if r.tcp else (r.tcp_error or "连不上")
     tail = []
     if r is best:
         tail.append("推荐")
     tail.append(KIND_NAMES.get(r.node.kind, r.node.kind))
     if r.node.method == "tls" and r.tcp:
-        tail.append(f"TCP {r.tcp_avg:g} ms")
+        tail.append(f"TCP {r.tcp_med:g} ms")
+    jitter = r.tls_jitter if r.node.method == "tls" else r.tcp_jitter
+    if jitter is not None and jitter >= 1:
+        tail.append(f"波动 {jitter:g} ms")
     if r.proxy:
         tail.append("⚠ 可能被代理")
     if r.error:
@@ -385,11 +419,10 @@ def run(
                     return
                 tcp_ms, tls_ms, err = tls(r.ip, n.port, n.host)
                 r.tls_sent += 1
+                r.tcp_sent += 1
                 if tcp_ms is not None:
                     r.tcp.append(tcp_ms)
-                    r.tcp_sent += 1
                 else:
-                    r.tcp_sent += 1
                     r.tcp_error = err
                 if tls_ms is None:
                     r.tls_error = err
@@ -433,6 +466,7 @@ def run(
     for r in results:
         r.proxy = proxy_suspicion(r)
         r.score = score(r)
-    # 行情口在前按评分排；合约表、登录口在后，保持内置顺序
-    results.sort(key=lambda r: (r.node.kind != "market", r.score if r.node.kind == "market" else 0))
+    mixed = _mixed_market_methods(results)
+    # 行情口在前按同口径排名；合约表、登录口在后，保持内置顺序
+    results.sort(key=lambda r: (r.node.kind != "market", _rank_key(r, mixed) if r.node.kind == "market" else (0.0, 0.0)))
     return DxReport(results, now().strftime("%Y-%m-%d %H:%M:%S"), cancelled)
