@@ -1,10 +1,10 @@
-"""ATAS Rithmic 连接监视。只读日志；ATAS 已打开时附着实时延迟。"""
+"""ATAS Rithmic / dxFeed 连接监视。只读日志；ATAS 已打开时附着实时延迟。"""
 from __future__ import annotations
 
 import os
-import tempfile
 import queue
 import sys
+import tempfile
 import threading
 import time
 from datetime import datetime
@@ -69,6 +69,7 @@ def blank_snapshot() -> dict:
         "last": None,
         "sources": [],
         "latency_feed_from": "",
+        "dxfeed_only": False,
         "stats": None,
         "probe_state": "",
         "probe_note": "",
@@ -135,8 +136,6 @@ class WatchApp:
 
     def __init__(self, root: tk.Tk, state: dict | None = None) -> None:
         self.root = root
-        # 1.0.1：像素尺寸按 DPI 放大。以前 150%/200% 缩放下字变大、行高和详情栏宽度不变，
-        # 文字挤在一起、详情被截断。
         try:
             self.dpi = max(root.winfo_fpixels("1i") / 96.0, 1.0)
         except tk.TclError:
@@ -251,8 +250,6 @@ class WatchApp:
         body.grid_columnconfigure(1, weight=0, minsize=page_w)
         body.grid_rowconfigure(0, weight=1)
 
-        # 1.0.1：四个服务器是固定版面，不能滚动。以前 scrollregion 比可视区高时（窗口矮或高 DPI）
-        # 滚轮会把整列往上推一行并停在那里；现在 scrollregion 始终等于可视区，且不接滚轮。
         self.list = tk.Canvas(body, bg=SURFACE, highlightthickness=0, bd=0, cursor="hand2", takefocus=0)
         self.list.grid(row=0, column=0, sticky="nsew", padx=(0, 16))
         self.list.bind("<Configure>", self._on_list_configure)
@@ -313,12 +310,7 @@ class WatchApp:
         self._paint_list()
 
     def _bind_input(self) -> None:
-        """滚轮和键盘统一在这里分派（1.0.1）。
-
-        滚轮：只有指针在右侧详情栏上时才滚动详情；其他地方（包括左侧服务器列表）一律不动。
-        Windows 的 Tk 8.6 可能把滚轮事件发给有焦点的控件而不是指针下的控件，所以按指针位置判断。
-        详情栏自己的绑定返回 "break"，避免 Text 默认绑定再滚一遍。
-        """
+        """滚轮和键盘统一在这里分派（1.0.1）。"""
         root, text = self.root, self.page_body
         for target in (root, text):
             target.bind("<MouseWheel>", self._wheel)
@@ -411,7 +403,6 @@ class WatchApp:
 
     def open_nodetest(self, _event=None) -> str:
         """打开节点测速窗口；已经开着就提到前面，不重复测。"""
-
         if self.nodewin is not None and not self.nodewin.closed:
             self.nodewin.lift()
             return "break"
@@ -446,15 +437,16 @@ class WatchApp:
 
     def _paint(self) -> None:
         snap = self.snap
-        word, tone = parse.overall(snap["plants"])
+        if snap.get("dxfeed_only"):
+            word, tone = "dxFeed 已连接", "ok"
+        else:
+            word, tone = parse.overall(snap["plants"])
         color = TONE[tone]
         region = snap.get("region") or "未选择服务器"
         self.sub.configure(text=region)
         src = snap.get("latency_source") or ""
         kind = snap.get("latency_feed_kind") or ""
-        # 1.0.7/1.0.8：延迟旁标出行情源（dxFeed / Rithmic）；名字优先实时探针，否则 app 日志
         multi = sources_text(snap)
-        # 1.0.9：多个行情源时标签只写“行情延迟”，各源名字写在数字旁边
         if multi:
             self.lat_caption.configure(text="行情延迟")
         else:
@@ -469,7 +461,6 @@ class WatchApp:
         if snap.get("median") is None:
             self.lat_value.configure(text="等待采样", fg=MUTED)
         elif src == "log":
-            # 1.0 修复 G12：日志值只在异常或恢复时写，标出它是多久以前的；恢复后显示“正常”。
             age = parse.format_age(snap.get("latency_age"))
             if snap.get("normal"):
                 text = f"正常（{snap['median']} ms · {age}）"
@@ -479,7 +470,6 @@ class WatchApp:
         elif multi:
             self.lat_value.configure(text=multi, fg=INK)
         else:
-            # 1.0.8：有最后一笔 / 峰值时一并显示（读不到就不写）
             bits = [f"{snap['median']} ms"]
             last = snap.get("last")
             peak = snap.get("peak")
@@ -502,7 +492,6 @@ class WatchApp:
         errors = snap.get("errors") or 0
         if errors:
             extra.append(f"后台错误 {errors} 次，见 %TEMP%\\{diag.LOG_NAME}")
-        # 1.0.1：提示（权限不足、探针退出、后台错误）放最前面。以前排在最后，窗口窄时被截掉看不到。
         head = ("    ".join(extra) + "    ") if extra else ""
         build = f"v{VERSION}" + (" · 内置 .NET" if VARIANT == BUNDLED else "")
         self.foot.configure(text=f"{head}{source}    {snap.get('when', '')}    {build}    {mode}")
@@ -540,7 +529,6 @@ class WatchApp:
             canvas.create_text(pad, y + rh * 0.63, text=sub, anchor="w", fill=MUTED, font=font_mono(9))
             tone = UPDATE if item["code"] in parse.BAD else OK if item["code"] == "LoginComplete" else MUTED
             canvas.create_text(width - pad, y + rh * 0.44, text=item["status"], anchor="e", fill=tone, font=font_cjk(10))
-        # 滚动区域等于可视区：confine 下画布无处可滚，左侧永远从第一行开始显示。
         canvas.configure(scrollregion=(0, 0, width, height), confine=True)
         canvas.yview_moveto(0)
         canvas.xview_moveto(0)
@@ -586,7 +574,6 @@ class WatchApp:
         last = self.snap.get("last")
         peak_text = f"{peak} ms" if peak is not None else "—"
         last_text = f"{last} ms" if isinstance(last, int) and last > 0 else "—"
-        # 1.0.8：实时也显示探针读到的峰值；读不到仍是 —
         lines = [
             ("行情延迟", f"{lat} ms" if lat is not None else "—"),
             ("最后一笔", last_text),
@@ -612,12 +599,7 @@ class WatchApp:
         self._render_page(lines)
 
     def _render_page(self, lines: list[tuple[str, str]]) -> None:
-        """1.0.1：只替换变了的那几行，滚动位置和选中文字都保留。
-
-        以前每秒延迟一变就 delete("1.0", "end") 整页重插，Text 的视图被重置到顶部，
-        用户往下滚的详情立刻弹回去。现在每个值带自己的 tag（v0、v1……），原地替换。
-        标签结构变了（极少见）才整页重建，这时按比例恢复原来的滚动位置。
-        """
+        """1.0.1：只替换变了的那几行，滚动位置和选中文字都保留。"""
         text = self.page_body
         old = self._page_lines
         text.configure(state="normal")
@@ -663,8 +645,7 @@ def reader(events: queue.Queue, stop: threading.Event, probe: ProbeSupervisor, c
         try:
             snap = collector.poll()
             now = time.monotonic()
-            # 1.0.10：不论当前是否在用实时读数，都定期确保探针在跑。
-            # ATAS 退出重开后探针若已退出，不能等“不是 live”才拉起（旧 live 文件可能还在 8 秒活窗内）。
+            # 1.0.10：不论当前是否在用实时读数，都定期确保探针在跑（1.0.11 自有探针活着时不扫进程）。
             if now - last_attach > 3.0:
                 last_attach = now
                 probe.ensure_running()
@@ -672,7 +653,6 @@ def reader(events: queue.Queue, stop: threading.Event, probe: ProbeSupervisor, c
             reasons.annotate(snap, probe.snapshot_status(), now, last_line)
             snap["clock_offset_ms"] = clock.offset_ms
             snap["errors"] = diag.errors
-            # 1.0 修复 G3：比较整个快照，峰值、采样时间、订阅变化都会推给界面。
             if snap != last:
                 last = snap
                 events.put(snap)

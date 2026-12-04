@@ -11,6 +11,10 @@
   实时延迟读不到的具体原因（见 reasons.py）。
 - 两个发行包的探针不同（自带 .NET 的大得多），部署到各自的子目录，互不覆盖：
   普通版 hooks/LiveProbe.exe（与 1.0.x 相同），-dotnet 版 hooks/dotnet/LiveProbe.exe。
+
+1.0.11：
+- 自有探针存活时直接返回 True，不再每 3 秒做全系统 CreateToolhelp32Snapshot 进程枚举
+  （ATAS 退出时探针自身会立即写 no_atas 状态并等待重开）。
 """
 from __future__ import annotations
 
@@ -149,14 +153,15 @@ class ProbeSupervisor:
         with self._lock:
             now = time.monotonic()
             self._reap(now)
+            # 1.0.11：自有探针活着就不再每 3 秒全系统枚举进程；ATAS 退出由探针自身写 no_atas
+            if self._proc is not None:
+                return True
             if not process_running(ATAS_IMAGE):
                 self.note = "ATAS 未运行"
                 self._set("no_atas", now)
                 return False
             if self.status["kind"] == "no_atas":
-                self._set("starting" if self._proc is not None else "", now)
-            if self._proc is not None:
-                return True
+                self._set("", now)
             if self._external_running():
                 # 别的探针（例如旧版 RithmicWatch 的）持有锁。它在跑就不部署，免得替换正在用的 exe。
                 self.note = ""

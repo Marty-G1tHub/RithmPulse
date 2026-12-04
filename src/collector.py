@@ -2,6 +2,9 @@
 
 每个文件一个 LogTail，只读新追加的行（S1/P2）。快照每次深拷贝后交出去，
 界面线程拿到的对象不会再被改（G4）。所有“多久以前”都用单调时钟（P4）。
+1.0.11：
+- LiveWatcher 近 5 分钟统计改为按行情源分桶，并在 Collector 过滤完 rithmic_down 后记录，避免双源混算或脏样本入队。
+- 纯 dxFeed 会话（无活跃 Rithmic rlog）单独标记 dxfeed_only 并独立计会话时长，不再被旧 Rithmic 断开状态误导。
 """
 from __future__ import annotations
 
@@ -187,7 +190,13 @@ class LiveWatcher:
         self._seq_at = 0.0
         self._state = ""
         self._state_at = 0.0
+        self._histories: dict[str, deque] = {}
         self.history: deque = deque()
+
+    def _prune(self, now: float) -> None:
+        for buf in self._histories.values():
+            while buf and now - buf[0][0] > HISTORY_SEC:
+                buf.popleft()
 
     def poll(self) -> dict | None:
         try:
@@ -200,6 +209,7 @@ class LiveWatcher:
         if live is None:
             return None
         now = self.clock()
+        advanced = False
         if live["seq"] != self._seq:
             first = self._seq is None
             self._seq = live["seq"]
@@ -207,17 +217,26 @@ class LiveWatcher:
                 self._seq_at = now - LIVE_ALIVE_SEC - 1
             else:
                 self._seq_at = now
-                if self._usable(live):
-                    self.history.append((now, live["market"]))
-        while self.history and now - self.history[0][0] > HISTORY_SEC:
-            self.history.popleft()
+                advanced = True
+        self._prune(now)
         live["alive"] = now - self._seq_at <= LIVE_ALIVE_SEC
         live["ok"] = live["alive"] and self._usable(live)
+        live["seq_advanced"] = advanced
+        live["clock_now"] = now
         # 1.0.3：同一状态持续了多久（例如“正在扫描内存，已 40 秒”）。
         if live["state"] != self._state:
             self._state, self._state_at = live["state"], now
         live["state_sec"] = now - self._state_at
         return live
+
+    def record(self, key: str, value: int, now: float | None = None) -> None:
+        """1.0.11：按行情源分桶记录有效实时读数（过滤完 rithmic_down 后调用）。"""
+        ts = self.clock() if now is None else now
+        buf = self._histories.setdefault(key, deque())
+        buf.append((ts, value))
+        while buf and ts - buf[0][0] > HISTORY_SEC:
+            buf.popleft()
+        self.history = buf
 
     @staticmethod
     def _usable(live: dict) -> bool:
@@ -226,8 +245,9 @@ class LiveWatcher:
         age = live["changed_age_ms"]
         return age is not None and age <= LIVE_STALE_MS
 
-    def stats(self) -> dict | None:
-        values = [v for _, v in self.history]
+    def stats(self, key: str | None = None) -> dict | None:
+        buf = self._histories.get(key) if key is not None else self.history
+        values = [v for _, v in (buf or ())]
         if len(values) < 5:
             return None
         return {
@@ -256,6 +276,7 @@ class Collector:
         self.app = AppWatcher(Path(app_dir) if app_dir else default_app_dir())
         self.live = LiveWatcher(Path(live_path) if live_path else default_live_path(), clock)
         self.now = now
+        self._dxfeed_started: datetime | None = None
 
     @staticmethod
     def _live_sources(live: dict | None, log_feed: str, rithmic_down: bool) -> tuple[list[dict], dict | None]:
@@ -287,6 +308,10 @@ class Collector:
         ordered = [primary] + [i for i in out if i is not primary]
         return ordered, primary
 
+    @staticmethod
+    def _bucket_key(src: dict) -> str:
+        return src.get("kind") or src.get("feed") or "default"
+
     def poll(self) -> dict:
         self.rlog.poll()
         self.app.set_session(self.rlog.session_start)
@@ -313,6 +338,7 @@ class Collector:
         snap["sources"] = [
             {k: src[k] for k in ("feed", "kind", "market", "last", "peak")} for src in sources
         ]
+        stats_key: str | None = None
         if use_live:
             snap["median"] = primary["market"]
             orders = primary.get("orders")
@@ -321,10 +347,16 @@ class Collector:
             snap["latency_source"] = "live"
             snap["latency_age"] = None
             snap["latency_stale"] = False
-            # 1.0.8：探针读到的 last / peak（读不到保持 None，不猜）
             snap["last"] = primary.get("last")
             if primary.get("peak") is not None:
                 snap["peak"] = primary["peak"]
+            stats_key = self._bucket_key(primary)
+            if live and live.get("seq_advanced"):
+                ts = live.get("clock_now")
+                for src in sources:
+                    self.live.record(self._bucket_key(src), src["market"], now=ts)
+                # 确保 self.history 指向当前主源
+                self.live.history = self.live._histories.get(stats_key, self.live.history)
         else:
             snap["median"] = app["median"]
             snap["orders"] = None
@@ -338,7 +370,7 @@ class Collector:
             snap["latency_age"] = age
             snap["latency_stale"] = age is not None and age > LOG_STALE_SEC
         down = bool(live and live["ok"]) and rithmic_down and not use_live
-        snap["stats"] = self.live.stats()
+        snap["stats"] = self.live.stats(stats_key)
         probe_state = live["state"] if live and live["alive"] else ""
         note = PROBE_STATE_NOTE.get(probe_state, "")
         if down:
@@ -347,7 +379,19 @@ class Collector:
         snap["probe_state_sec"] = int(live["state_sec"]) if probe_state else None
         snap["live_market_down"] = down
         snap["probe_note"] = note
-        start = self.rlog.session_start
+        # 1.0.11：纯 dxFeed 实时会话（无活跃 Rithmic 连接）不借用旧 Rithmic 断开状态或旧会话起点
+        rlog_word, _ = parse.overall(plants)
+        dxfeed_only = bool(
+            use_live and sources and all(s["kind"] == "dxFeed" for s in sources)
+            and (not self.rlog.source or rithmic_down or rlog_word in ("等待日志", "已断开"))
+        )
+        if dxfeed_only:
+            if self._dxfeed_started is None:
+                self._dxfeed_started = now
+        elif not (use_live and any(s["kind"] == "dxFeed" for s in sources)):
+            self._dxfeed_started = None
+        snap["dxfeed_only"] = dxfeed_only
+        start = self._dxfeed_started if dxfeed_only else self.rlog.session_start
         snap["latency_started"] = start.strftime(parse.STAMP_FMT) if start else ""
         snap["source"] = self.rlog.source
         snap["when"] = now.strftime("%H:%M:%S")
