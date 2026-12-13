@@ -12,14 +12,14 @@ using System.Text;
 /// - expectedKinds 同 PID 内做并集（UnionWith），配合 5s→15s→30s→60s→120s 退避，重连窗口期不会失忆也不猛扫。
 /// - 仍有新鲜读数时（periodic / 部分 kind_gap），重发现期间保持实时采样心跳（LiveBeat.KeepAlive），前台不再每 2 分钟闪回“正在扫描”。
 /// - 移除 failed>=3 绕过，incompatible 过启动宽限期后停止空转扫堆。
-/// - Last / Peak 改为每秒按 LiveField 实时重读，移除静态 Median 回填；live / cache 改为无 BOM UTF-8 写入。
+/// - Last / Peak 改为每秒按 LiveField 实时重读，移除静态 Median 回填；live / cache 改为无 BOM UTF-8 写入；slot 缓存升 v6 持久化描述符。
 /// </summary>
 internal static class Program
 {
     // 以下文件名和互斥体是与 Python 端、已安装旧版 RithmicWatch 共用的兼容名，不随 RithmPulse 更名。
     const string LiveName = "ATASX-rithmic-live.txt";
     const string CacheName = "ATASX-rithmic-slot.txt";
-    const string CacheVersion = "v5";  // 1.0.9：名字改走白名单；1.0.11 缓存格式兼容 v5（不再存冻结 last/peak）
+    // 1.0.11：缓存升 v6，持久化 LiveField 描述符；旧 v5 整文件丢弃（末列可能是冻结数值）。
     const string MutexName = @"Local\RithmicWatchLiveProbe";
     const uint ProcessRights = 0x0010 | 0x0400;
     const uint Synchronize = 0x00100000;
@@ -265,14 +265,21 @@ internal static class Program
         // 方法表和字段偏移不会变。对象只在原来那一段里挪动，不必再附着诊断会话。
         // 1.0.9：上次认出过连接器名时不走窄扫（窄扫拿不到名字，也可能只找到一个源），直接完整查找。
         bool hadNames = cached.Slots.Any(x => !string.IsNullOrEmpty(x.Feed));
-        if (!force && !hadNames && cached.Shape.Mt != 0 && cached.Ranges.Count > 0)
+        // 有连接器名，或 Last/Peak 挂在子对象上时，窄扫拿不到/重挂不了描述符，直接完整查找。
+        bool childLive = SlotCache.HasChildLiveField(cached.Slots);
+        if (!force && !hadNames && !childLive && cached.Shape.Mt != 0 && cached.Ranges.Count > 0)
         {
             var narrow = Finder.Scan(handle, cached.Shape, cached.Ranges);
-            if (narrow.Slots.Count > 0 && TrySample(handle, narrow.Slots, null, out _, out _))
+            if (narrow.Slots.Count > 0)
             {
-                ProbeLog.Write($"range slots={narrow.Slots.Count}");
-                SaveCache(pid, start, narrow);
-                return narrow.Slots;
+                var remapped = SlotCache.RemapRelative(narrow.Slots, cached.Slots);
+                var withFields = new ScanResult(remapped, narrow.Shape, narrow.Ranges);
+                if (TrySample(handle, remapped, null, out _, out _))
+                {
+                    ProbeLog.Write($"range slots={remapped.Count} liveFields={remapped.Count(s => s.Last != null || s.Peak != null)}");
+                    SaveCache(pid, start, withFields);
+                    return remapped;
+                }
             }
             ProbeLog.Write("range miss");
         }
@@ -449,64 +456,20 @@ internal static class Program
             if (!File.Exists(path))
                 return ScanResult.Empty;
             var lines = File.ReadAllLines(path, Utf8NoBom);
-            // 0.5 的 v1/v2 缓存按字段顺序认行情，可能认错，直接丢弃重新扫描。
-            if (lines.Length < 2 || lines[0] != CacheVersion)
+            // v5 及更早整文件丢弃（v5 末列可能是冻结 last/peak 数值，不能当偏移）。
+            if (lines.Length < 2 || lines[0] != SlotCache.Version)
                 return ScanResult.Empty;
-            return ParseCache(lines, pid, start);
+            return SlotCache.Parse(lines, pid, start);
         }
         catch { return ScanResult.Empty; }
     }
 
-    static ScanResult ParseCache(string[] lines, int pid, long start)
-    {
-        var head = lines[1].Split('\t');
-        if (head.Length < 7 || head[0] != pid.ToString() || head[1] != start.ToString())
-            return ScanResult.Empty;
-        if (!ulong.TryParse(head[2], out ulong mt))
-            return ScanResult.Empty;
-        if (!int.TryParse(head[3], out int market) || !int.TryParse(head[4], out int orders))
-            return ScanResult.Empty;
-        if (!int.TryParse(head[5], out int level) || !int.TryParse(head[6], out int visible))
-            return ScanResult.Empty;
-        var shape = new Shape(mt, market, orders, level, visible);
-        var ranges = new List<(ulong, ulong)>();
-        var slots = new List<Slot>();
-        for (int i = 2; i < lines.Length; i++)
-        {
-            var part = lines[i].Split('\t');
-            if (part.Length >= 3 && part[0] == "R"
-                && ulong.TryParse(part[1], out ulong rangeStart)
-                && ulong.TryParse(part[2], out ulong rangeEnd)
-                && rangeEnd > rangeStart)
-            {
-                ranges.Add((rangeStart, rangeEnd));
-                continue;
-            }
-            if (part.Length >= 5 && part[0] == "S" && TrySlot(part[1..], out var slot))
-                slots.Add(slot);
-        }
-        return new ScanResult(slots, shape, ranges);
-    }
-
-    static bool TrySlot(string[] part, out Slot slot)
-    {
-        slot = default;
-        if (part.Length < 4)
-            return false;
-        if (!ulong.TryParse(part[0], out ulong obj) || !ulong.TryParse(part[1], out ulong mt))
-            return false;
-        if (!int.TryParse(part[2], out int market) || !int.TryParse(part[3], out int orders))
-            return false;
-        string feed = part.Length >= 5 && FeedName.LooksLikeFeed(part[4]) ? part[4] : "";
-        slot = new Slot(obj, mt, market, orders, feed);
-        return true;
-    }
 
     static void SaveCache(int pid, long start, ScanResult found)
     {
         var text = new StringBuilder();
         var shape = found.Shape;
-        text.Append(CacheVersion).Append('\n')
+        text.Append(SlotCache.Version).Append('\n')
             .Append(pid).Append('\t').Append(start).Append('\t')
             .Append(shape.Mt).Append('\t').Append(shape.MarketOff).Append('\t')
             .Append(shape.OrdersOff).Append('\t').Append(shape.LevelOff).Append('\t')
@@ -514,9 +477,7 @@ internal static class Program
         foreach (var (rangeStart, rangeEnd) in found.Ranges)
             text.Append('R').Append('\t').Append(rangeStart).Append('\t').Append(rangeEnd).Append('\n');
         foreach (var slot in found.Slots)
-            text.Append('S').Append('\t').Append(slot.Obj).Append('\t').Append(slot.Mt).Append('\t')
-                .Append(slot.MarketOff).Append('\t').Append(slot.OrdersOff).Append('\t')
-                .Append(slot.Feed ?? "").Append("\t\t\n");
+            SlotCache.AppendSlot(text, slot);
         AtomicWrite(Path.Combine(Path.GetTempPath(), CacheName), text.ToString());
     }
 

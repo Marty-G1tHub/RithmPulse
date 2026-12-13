@@ -24,6 +24,8 @@
 - **dxFeed 跨协议同口径**：443（2-RTT TLS）与 6450（1-RTT TCP）同时直连可用时，推荐排名按 1-RTT TCP 中位数同口径比较
 - **Rithmic 快速模式与 UI 优化**：测速窗默认仅测 15 个网关服务器（约 2 秒完成），勾选「测全部地址」可展开全量 77 端点；标注 Colo 75 聚合/非聚合区别；进度原地更新不重建整表，支持点击单个网关按需展开
 - **规则一致性**：新增共享用例 `tests/feed_name_cases.json`，统一校验 Python `parse.py` 与 C# `FeedName.cs` 白名单关键词
+- **slot 缓存 v6**：持久化 Last/Peak 的 `LiveField` 描述符（`@offset:kind` / `obj:mt:offset:kind`）；整文件拒绝旧 v5 及裸数字列；窄扫可相对重挂；`SlotCache.SelfTest` 覆盖
+- **CI**：新增 `.github/workflows/ci.yml`（PR / `main` / `v1.0.11` 推送跑 pytest + LiveProbe `--selftest` / `--once`，不发版）；`release.yml` 未改
 
 ## 1.0.10.0 — 2026-11-06
 
