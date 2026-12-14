@@ -1,17 +1,10 @@
-"""Rithmic 网关测速（1.0.5）：对内置的 15 个 Rithmic Paper Trading 网关的全部服务器地址测 DNS + TCP。
+"""Rithmic 网关测速（1.0.5 起；1.0.11 改中位数评分 + 抖动显示 + 快速/完整双模式）。
 
 地址来自 rithmic_nodes.py（由 tools/gen_rithmic_nodes.py 从 connection_params 文件生成，编进 exe）。
-
-做法：
-- 先去重：同一个 host 只解析一次 DNS，同一个 host:port 只测一次 TCP，结果在各网关之间共用。
-  按 host 去重而不是按 IP：代理的 fake-ip 模式会把很多域名解析到同一个假 IP。
-- 有界并发：最多 WORKERS 个线程同时解析 / 连接，100 多个地址十几秒内测完，不会一次打出几百个连接。
-  每个 host:port 自己的几次 TCP 是串行的。
-- ICMP 可选（默认关）：开了以后每个解析出的 IP ping PING_COUNT 次，只显示，不参与评分。
-- 网关评分 = 网关自己的服务器（MML_LOC_BROK_ADDR，角色 broker）的 TCP 平均 + 失败% × 20。
-  域名 / 许可 / 日志服务器是各网关共用的芝加哥服务器，拿它们算中位数会把所有网关拉成一样，
-  所以只作参考：显示可达数 n/m、最快和中位 TCP。broker 连不上的网关不推荐。
-- 解析到 198.18.0.0/15（fake-ip）或 TCP 握手 < 2 ms 连公网 IP 的，标出“可能被代理/TUN 干扰”。
+1.0.11：
+- 网关评分改用 broker 的 TCP 中位数（tcp_med + tcp_fail × 20），避免单次冷启动尖峰拉偏排序；同时展示抖动。
+- 支持 brokers_only 快速模式（默认测速窗仅测 15 个网关服务器，约 2 秒完成）；勾选“测全部地址”才测全部 77 个端点。
+- 区分 Summary 聚合行情与非聚合逐笔（如 Colo 75 vs Colo 75 Summary）。
 只读建议，不改 ATAS 的任何设置。
 """
 from __future__ import annotations
@@ -64,11 +57,13 @@ def builtin_gateways() -> list[Gateway]:
     ]
 
 
-def unique_targets(gateways: list[Gateway]) -> list[tuple[str, int]]:
+def unique_targets(gateways: list[Gateway], brokers_only: bool = False) -> list[tuple[str, int]]:
     seen: dict[tuple[str, int], None] = {}
     for g in gateways:
-        for e in g.endpoints:
-            seen.setdefault((e.host, e.port), None)
+        eps = [g.broker] if (brokers_only and g.broker is not None) else list(g.endpoints)
+        for e in eps:
+            if e is not None:
+                seen.setdefault((e.host, e.port), None)
     return list(seen)
 
 
@@ -97,6 +92,10 @@ class GatewayResult:
         return sum(1 for _, r in self.endpoints if r.tcp)
 
     @property
+    def tested(self) -> int:
+        return sum(1 for _, r in self.endpoints if r.tcp_sent or r.error)
+
+    @property
     def total(self) -> int:
         return len(self.endpoints)
 
@@ -106,23 +105,32 @@ class GatewayResult:
 
     @property
     def fastest(self) -> float | None:
-        values = [r.tcp_avg for _, r in self.endpoints if r.tcp]
+        values = [r.tcp_med for _, r in self.endpoints if r.tcp]
         return min(values) if values else None
 
     @property
     def median(self) -> float | None:
-        values = [r.tcp_avg for _, r in self.endpoints if r.tcp]
+        values = [r.tcp_med for _, r in self.endpoints if r.tcp]
         return round(statistics.median(values), 1) if values else None
 
     @property
     def proxy(self) -> list[NodeResult]:
         return [r for _, r in self.endpoints if r.proxy]
 
+    @property
+    def feed_mode(self) -> str:
+        """区分 Summary 聚合与非聚合逐笔，方便 Colo 75 并列时分辨。"""
+        if "summary" in self.gateway.name.lower() or "_sum" in (self.gateway.md_login or "").lower():
+            return "聚合行情"
+        if "colo 75" in self.gateway.name.lower():
+            return "非聚合逐笔"
+        return ""
+
 
 def gateway_score(broker: NodeResult | None) -> float:
-    if broker is None or not broker.tcp:
+    if broker is None or not broker.tcp or broker.tcp_med is None:
         return UNUSABLE
-    return round(broker.tcp_avg + broker.tcp_fail * 20.0, 1)
+    return round(broker.tcp_med + broker.tcp_fail * 20.0, 1)
 
 
 @dataclass
@@ -133,6 +141,7 @@ class RithmicReport:
     cancelled: bool = False
     targets: int = 0
     hosts: int = 0
+    brokers_only: bool = False
 
     @property
     def best(self) -> GatewayResult | None:
@@ -171,8 +180,13 @@ class RithmicReport:
         if best is None:
             return "没有可用的 Rithmic 网关：所有网关服务器都连不上。请检查网络、代理或防火墙。"
         b = best.broker
-        text = (f"网关服务器 {b.host}:{b.port} TCP 平均 {b.tcp_avg:g} ms，失败 {nodetest.fmt_pct(b.tcp_fail)}，"
-                f"评分 {best.score:g}；全部地址可达 {best.reachable}/{best.total}")
+        jitter = f"，波动 {b.tcp_jitter:g} ms" if b.tcp_jitter is not None and b.tcp_jitter >= 1 else ""
+        if self.brokers_only:
+            scope = "快速模式（仅测网关服务器）"
+        else:
+            scope = f"全部地址可达 {best.reachable}/{best.total}"
+        text = (f"网关服务器 {b.host}:{b.port} TCP 中位 {b.tcp_med:g} ms{jitter}，失败 {nodetest.fmt_pct(b.tcp_fail)}，"
+                f"评分 {best.score:g}；{scope}")
         if b.avg_ping is not None:
             text += f"；ping {b.avg_ping:g} ms"
         return text
@@ -203,14 +217,16 @@ class RithmicReport:
         return {
             "when": self.when,
             "cancelled": self.cancelled,
+            "brokers_only": self.brokers_only,
             "best": best.name if best else "",
             "best_host": f"{b.host}:{b.port}" if b else "",
             "reason": self.reason(),
             "proxy": bool(self.proxy_suspects),
             "fake_ip": len(self.fake_ip_hosts),
             "rows": [
-                {"name": g.name, "score": g.score, "broker": g.broker.tcp_avg if g.broker else None,
-                 "reachable": g.reachable, "total": g.total}
+                {"name": g.name, "score": g.score, "broker": g.broker.tcp_med if g.broker else None,
+                 "jitter": g.broker.tcp_jitter if g.broker else None,
+                 "reachable": g.reachable, "tested": g.tested, "total": g.total}
                 for g in self.gateways
             ],
         }
@@ -242,19 +258,17 @@ def run(
     ping_count: int = PING_COUNT,
     timeout_ms: int = TIMEOUT_MS,
     now: Callable[[], datetime] = datetime.now,
+    brokers_only: bool = False,
 ) -> RithmicReport:
-    """并发测所有去重后的地址，按网关汇总。progress(已完成, 总数, 说明) 会从工作线程里调用。
-
-    make_pinger 给了就做 ICMP（每个工作线程各用自己的句柄，用完关闭）。cancel 置位后不再开始新的
-    解析 / 连接，正在进行的最多再等一个超时。
-    """
+    """并发测去重后的地址，按网关汇总。brokers_only=True 时只测每个网关的 broker 节点（约 2 秒完成）。"""
     gateways = list(gateways if gateways is not None else builtin_gateways())
     cancel = cancel or threading.Event()
     progress = progress or (lambda *_: None)
     workers = max(1, int(workers))
-    targets = unique_targets(gateways)
+    all_targets = unique_targets(gateways, brokers_only=False)
+    targets = unique_targets(gateways, brokers_only=brokers_only)
     hosts = list(dict.fromkeys(h for h, _ in targets))
-    results = {t: NodeResult(t[0], t[0], t[1]) for t in targets}
+    results = {t: NodeResult(t[0], t[0], t[1]) for t in all_targets}
     ips: dict[str, str] = {}
     dns_err: dict[str, str] = {}
     lock = threading.Lock()
@@ -341,7 +355,6 @@ def run(
         for fn, items in ((do_resolve, hosts), (do_target, targets)):
             pending = set()
             it = iter(items)
-            # 自己限流：同一时刻最多 workers 个任务在队列里，取消时不会还压着几十个没开始的任务
             while True:
                 while len(pending) < workers and not cancel.is_set():
                     item = next(it, None)
@@ -365,7 +378,8 @@ def run(
                 except Exception:  # noqa: BLE001
                     pass
 
-    for r in results.values():
+    for t in targets:
+        r = results[t]
         if r.ip in pinged:
             got, sent = pinged[r.ip]
             r.pings, r.ping_sent = list(got), sent
@@ -379,4 +393,4 @@ def run(
         out.append(gr)
     out.sort(key=lambda g: g.score)  # 稳定排序：同分保持网关名顺序
     return RithmicReport(out, now().strftime("%Y-%m-%d %H:%M:%S"), make_pinger is not None, cancelled,
-                         len(targets), len(hosts))
+                         len(targets), len(hosts), brokers_only=brokers_only)

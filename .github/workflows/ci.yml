@@ -1,0 +1,53 @@
+name: ci
+
+on:
+  push:
+    branches: [main, "v1.0.11"]
+  pull_request:
+    branches: [main, "v1.0.11"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Install Python tools
+        run: python -m pip install -r requirements-build.txt
+
+      - name: Tests
+        run: python -m pytest -q tests -rs
+
+      - name: Build LiveProbe (framework-dependent)
+        run: |
+          New-Item -ItemType Directory -Force hooks | Out-Null
+          dotnet publish probe\LiveProbe\LiveProbe.csproj -c Release -r win-x64 --self-contained false -o hooks
+          if (-not (Test-Path hooks\LiveProbe.exe)) { throw "hooks\LiveProbe.exe missing" }
+
+      - name: LiveProbe --selftest
+        run: |
+          $t = Start-Process -FilePath hooks\LiveProbe.exe -ArgumentList '--selftest' -Wait -PassThru -NoNewWindow
+          if ($t.ExitCode -ne 0) { throw "LiveProbe --selftest exit code $($t.ExitCode)" }
+
+      - name: LiveProbe --once (no ATAS => exit 2)
+        run: |
+          $q = Start-Process -FilePath hooks\LiveProbe.exe -ArgumentList '--once' -Wait -PassThru -NoNewWindow
+          if ($q.ExitCode -ne 2) { throw "LiveProbe --once exit code $($q.ExitCode) (expected 2)" }

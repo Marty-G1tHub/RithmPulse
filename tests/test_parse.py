@@ -1,7 +1,11 @@
+import json
 from datetime import datetime, timedelta
+from pathlib import Path
 
 import parse
 from conftest import PEER, alert, login_block
+
+ROOT = Path(__file__).resolve().parent.parent
 
 
 def test_peer_with_and_without_resolved_address():  # G7
@@ -82,11 +86,10 @@ def test_live_state_only_line():
 def test_session_start_plain_and_offset():  # G14
     name = "rlogs_20260105090000.000"
     assert parse.session_start(name) == datetime(2026, 1, 5, 9, 0, 0)
-    created = datetime(2026, 1, 5, 17, 0, 3).timestamp()  # 文件名是 UTC，本地 +8
+    created = datetime(2026, 1, 5, 17, 0, 3).timestamp()
     assert parse.session_start(name, created) == datetime(2026, 1, 5, 17, 0, 0)
     near = datetime(2026, 1, 5, 9, 0, 40).timestamp()
     assert parse.session_start(name, near) == datetime(2026, 1, 5, 9, 0, 0)
-    # 跨很多天的创建时间不是时区偏移（Windows CI 上测试文件“今天刚写”）
     far = datetime(2026, 10, 31, 14, 0, 0).timestamp()
     assert parse.session_start(name, far) == datetime(2026, 1, 5, 9, 0, 0)
     assert parse.session_start("other.000") is None
@@ -118,12 +121,10 @@ def test_app_latency_keeps_connector_name():  # 1.0.7
     assert got["median"] == 684 and got["peak"] == 2129 and got["normal"] is True
     assert got["feed"] == "dxFeed prop Data" and parse.feed_kind(got["feed"]) == "dxFeed"
     assert parse.feed_kind("Rithmic") == "Rithmic" and parse.feed_kind("") == ""
-    # 旧格式没有连接器名
     assert parse.parse_app("2026-01-05 09:12:00 WARN market data latency: median 40 ms, peak 80 ms\n")["feed"] == ""
 
 
 def test_live_line_with_feed_last_peak():
-    """1.0.8：9 列 live 行解析；旧 6 列仍通；缺字段留空。"""
     old = "2026-01-05 12:00:00.123\t146\t12\tok\t7\t500\n"
     got = parse.parse_live_text(old)
     assert got["market"] == 146 and got["feed"] == "" and got["last"] is None and got["peak"] is None
@@ -133,30 +134,30 @@ def test_live_line_with_feed_last_peak():
     partial = "2026-01-05 12:00:00.123\t146\t\tok\t7\t500\tRithmic Paper\t\t\n"
     got = parse.parse_live_text(partial)
     assert got["feed"] == "Rithmic Paper" and got["last"] is None and got["peak"] is None
-    # 多于 9 列也只取前几列相关字段（容错），但至少 6 列
     assert parse.parse_live_text("a\tb\tc\n") is None
 
 
-def test_looks_like_feed_whitelist():
-    """1.0.9：连接器名白名单，AX 这类短码、类型名、主机名都不算。"""
-    for good in ("dxFeed prop Data", "Rithmic[Apex]", "TheTradingPit dxFeed", "Rithmic Paper Trading"):
+def test_looks_like_feed_whitelist_and_cs_parity():
+    cases = json.loads((ROOT / "tests" / "feed_name_cases.json").read_text(encoding="utf-8"))
+    assert tuple(cases["keywords"]) == parse.FEED_KEYWORDS
+    cs = (ROOT / "probe" / "LiveProbe" / "FeedName.cs").read_text(encoding="utf-8")
+    for kw in cases["keywords"]:
+        assert f'"{kw}"' in cs
+    for good in cases["accept"]:
         assert parse.looks_like_feed(good), good
-    for bad in ("AX", "ax", "", "  ", "dx", "A1B2", "Id", "OFT.DxFeed.DxFeedConnector",
-                "OFT.Platform.Managers.Connections.ConnectorLatencyAdapter", "dxFeed latency manager",
-                "get-prod-dxlink-rt.dxfeed.com", "wss://demo.dxfeed.com/webservice", "x" * 121 + "dxfeed"):
+    for bad in cases["reject"]:
         assert not parse.looks_like_feed(bad), bad
-    assert parse.feed_kind("TheTradingPit dxFeed") == "dxFeed"
-    assert parse.feed_kind("prop Data") == "dxFeed"
+    assert not parse.looks_like_feed("x" * 121 + "dxfeed")
+    for name, expected_kind in cases["kinds"].items():
+        assert parse.feed_kind(name) == expected_kind, name
 
 
 def test_live_feed_AX_is_dropped():
-    """1.0.8 探针误认的 AX 不当名字用。"""
     got = parse.parse_live_text("2026-11-05 11:16:47.072\t109\t\tok\t47\t3000\tAX\t1\t\n")
     assert got["market"] == 109 and got["feed"] == ""
 
 
 def test_live_multi_line():
-    """1.0.9：每个行情源一行，主读数在最后一行；只收同 seq 的行。"""
     text = (
         "2026-11-05 11:16:47.072\t571\t\tok\t48\t0\tRithmic[Apex]\t\t\n"
         "2026-11-05 11:16:47.072\t108\t\tok\t48\t0\tdxFeed prop Data\t\t\n"
@@ -165,16 +166,13 @@ def test_live_multi_line():
     assert got["market"] == 108 and got["feed"] == "dxFeed prop Data" and got["seq"] == 48
     assert [s["feed"] for s in got["sources"]] == ["Rithmic[Apex]", "dxFeed prop Data"]
     assert [s["market"] for s in got["sources"]] == [571, 108]
-    # 别的 seq 的残行不收
     mixed = "2026-11-05 11:16:46.000\t500\t\tok\t47\t0\tRithmic[Apex]\t\t\n" + text.splitlines(True)[1]
     got = parse.parse_live_text(mixed)
     assert len(got["sources"]) == 1 and got["market"] == 108
-    # 主行坏了整份不收
     assert parse.parse_live_text(text.splitlines(True)[0] + "garbage\n") is None
 
 
 def test_live_old_single_line_still_parses():
-    """旧 6 列 / 1.0.8 的 9 列单行仍然可读，sources 里就是它自己。"""
     for line in ("2026-01-05 12:00:00.123\t146\t12\tok\t7\t500\n",
                  "2026-01-05 12:00:00.123\t146\t12\tok\t7\t500\tdxFeed prop Data\t95\t210\n"):
         got = parse.parse_live_text(line)

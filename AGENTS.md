@@ -2,14 +2,14 @@
 
 任意新 Agent 接手 RithmPulse 的标准冷启动入口。先读本文件，再按下方阅读顺序补齐细节。本仓库即全部研究和工作的依据；不要依赖聊天记录或仓库以外的本地资料。
 
-当前已发布版本：`VERSION.txt` 为 **1.0.10.0**，对应 git 标签 `v1.0.10`。
+当前版本：`VERSION.txt` 为 **1.0.11.0**，对应 git 标签 `v1.0.11`。
 
 ## 阅读顺序
 
 1. 本文件（定位、红线、待办、命令）
 2. `README.md`（面向终端用户的产品说明；不要改其结构，尤其不要增加「与旧版」关系章节）
 3. `CHANGELOG.md`（按版本记录的功能与修复）
-4. `docs/HANDOFF.md`（LiveProbe 机制、v1.0.7–v1.0.10 技术决策、构建与兼容约定）
+4. `docs/HANDOFF.md`（LiveProbe 机制、v1.0.7–v1.0.11 技术决策、构建与兼容约定）
 
 改代码前，再打开对应源文件核对，不要凭记忆推断类名、偏移或阈值。
 
@@ -44,19 +44,20 @@ Windows 10/11 x64 上的**只读**延迟监测与服务器测速工具，覆盖 
 
 | 路径 | 说明 |
 |------|------|
-| `src/watch.py` | 主窗口；单实例互斥体；读取线程里定期 `ensure_running` |
-| `src/collector.py` | 合成 rlog / app 日志 / live 文件快照；双源整理与旧值抑制 |
-| `src/parse.py` | rlog / app / live 解析；`looks_like_feed` / `feed_kind` 与探针白名单一致 |
-| `src/live_attach.py` | 部署并拉起 LiveProbe（`--parent`） |
+| `src/watch.py` | 主窗口；单实例互斥体；纯 dxFeed 会话顶栏状态；读取线程里定期 `ensure_running` |
+| `src/collector.py` | 合成 rlog / app 日志 / live 文件快照；按源分桶 5 分钟统计与旧值抑制 |
+| `src/parse.py` | rlog / app / live 解析；`looks_like_feed` / `feed_kind` 与探针白名单一致（见 `tests/feed_name_cases.json`） |
+| `src/live_attach.py` | 部署并拉起 LiveProbe（`--parent`）；自有探针存活时不扫进程 |
 | `src/reasons.py` | 读不到实时延迟时的底栏 / 详情原因 |
-| `src/nodetest.py`、`nodewin.py` | 节点测速与测速窗口 |
+| `src/nodetest.py`、`rithmictest.py`、`dxfeedtest.py`、`nodewin.py` | 节点测速与测速窗口（中位数+抖动、dxFeed 1-RTT 同口径、Rithmic 快速/全量模式） |
 | `src/rithmic_nodes.py` | 由脚本生成的内置 Rithmic 网关表，不要手改 |
 | `src/dxfeed_nodes.py` | 内置 dxFeed 地址 |
-| `probe/LiveProbe/` | .NET 8 只读探针（ClrMD） |
-| `tests/` | pytest；非 Windows 下用 Win32 垫片 |
+| `probe/LiveProbe/` | .NET 8 只读探针（ClrMD + 1Hz `LiveField` 实时读取；slot 缓存 v6） |
+| `tests/` | pytest + `feed_name_cases.json`；非 Windows 下用 Win32 垫片 |
 | `tools/gen_rithmic_nodes.py`、`tools/rithmic_params/` | 从参数文件生成网关表 |
 | `tools/gen_version_info.py` | 由 `VERSION.txt` 生成 exe 版本资源 |
 | `build.bat`、`archive-dist.ps1`、`launch.bat` | 本地构建、普通版归档、启动 |
+| `.github/workflows/ci.yml` | PR 与分支推送：pytest、构建 LiveProbe、`--selftest` / `--once`（不发版） |
 | `.github/workflows/release.yml` | 打 `v*` 标签后在 Windows 上测试、双 exe 构建、SHA256、上传 Release |
 
 用户文档里的读写路径、底栏原因和测速规则以 `README.md` 为准，此处不重复。
@@ -77,7 +78,7 @@ Windows 上：
 python -m pytest -q tests
 ```
 
-改 LiveProbe 重发现或连接器名规则后，还须在 Windows 上运行 `LiveProbe.exe --selftest`（CI 发版也会跑）。仓库内的 pytest 不编译 C# 探针。
+改 LiveProbe 重发现、连接器名或 slot 缓存规则后，还须在 Windows 上运行 `LiveProbe.exe --selftest`（`ci.yml` 与发版流水线都会跑）。仓库内的 pytest 不编译 C# 探针。
 
 ## 冷启动：本地构建（Windows）
 
@@ -99,31 +100,32 @@ build.bat noarchive  :: 只构建普通版，供 CI 使用
 1. 只改 `VERSION.txt`（`a.b.c.d`）
 2. 在 `CHANGELOG.md` 写这一版的变化
 3. 正常提交（不要 `--no-verify`、不要 amend 已推送的 commit）
-4. 打标签 `v<主>.<次>.<修>`（由 `VERSION.txt` 前三段推出，例如 `1.0.10.0` → `v1.0.10`）并推送标签
+4. 打标签 `v<主>.<次>.<修>`（由 `VERSION.txt` 前三段推出，例如 `1.0.11.0` → `v1.0.11`）并推送标签
 5. GitHub Actions `.github/workflows/release.yml` 在 `windows-latest` 上跑测试、构建两个 exe、检查版本资源与打包内容、跑探针 `--selftest` 和 `--once`（无 ATAS 时期望退出码 2）、确认 `-dotnet` 探针自包含、计算 SHA256，并上传到同名 Release
 6. 下载 Release 中的两个 exe 与 `SHA256.txt`，本地再核一次哈希后再分发
 
-也可用 `workflow_dispatch` 手动跑工作流，但标签名必须与 `VERSION.txt` 推出的 tag 一致。历史上跳过了 1.0.2。
+也可用 `workflow_dispatch` 手动跑工作流，但标签名必须与 `VERSION.txt` 推出的 tag 一致。历史上跳过了 1.0.2。分支推送与 PR 走 `.github/workflows/ci.yml`（只测与探针自检，不发版）。
 
 ## 当前状态与待办
 
-截至 1.0.10.0（`main` 与已发布的 `v1.0.10`），自动化测试已覆盖重发现与旧值抑制的逻辑。下面两项仍**待 Windows 实机确认**，不要把它们写成已经实测通过：
+截至 1.0.11.0，自动化测试覆盖重发现保龄/退避、静默心跳、双源分桶统计、纯 dxFeed 状态、中位数+抖动、dxFeed 1-RTT 同口径、Rithmic 快速模式，以及 slot 缓存 v6 的 LiveField 编解码。以下项目仍需在装有 ATAS 的 Windows 实机确认：
 
-1. ATAS 退出再打开后，实时延迟约十余秒恢复
-2. Rithmic 断线重连后，约 15–60 秒恢复最新延迟，且 dxFeed 延迟不丢
+1. ATAS 退出再打开后，实时延迟约数秒到十余秒恢复
+2. Rithmic 断线重连后，约 15–60 秒恢复最新延迟，且 dxFeed 不断流、不闪回“正在扫描”
+3. 休市 / 全员停滞 >60 秒时，保持 `stale` 不反弹回 `ok`；`Last` / `Peak` 在活跃行情下随 1Hz 采样实时跳动；探针重启后复用 v6 缓存仍能继续读 Last/Peak
 
-预期依据见 `docs/HANDOFF.md` 的 1.0.10 节。确认时请记录实际耗时、顶栏是否短暂回退日志并显示「正在扫描」，以及双源场景下 dxFeed 读数是否一直保留。
+预期依据见 `docs/HANDOFF.md` 的 1.0.10 / 1.0.11 节。确认时请记录实际耗时、顶栏是否短暂回退日志并显示「正在扫描」，以及双源场景下 dxFeed 读数是否一直保留。
 
 ## 仓库边界
 
-本仓库完整管理：Python 主程序、LiveProbe、测试、内置节点表、用户文档、构建脚本和 GitHub Actions 发版流程。
+本仓库完整管理：Python 主程序、LiveProbe、测试、内置节点表、用户文档、构建脚本和 GitHub Actions（`ci.yml` / `release.yml`）流程。
 
 不属于本仓库、也不得入库：`dist/`、`hooks/`、`releases/` 等构建产物（已在 `.gitignore`）；运行时的 live / 缓存 / 日志文件；任何密钥或凭据；以及本仓库以外的本地历史归档或私密工具。
 
 ## 接手检查清单
 
-- [ ] `git fetch` 后确认当前分支与 `origin/main` 一致，`VERSION.txt` 与最新 tag 对应
+- [ ] `git fetch` 后确认当前分支与目标一致，`VERSION.txt` 与计划发版 tag 对应
 - [ ] 用上面的 Linux 或 Windows 命令跑完全部测试，工作树没有未跟踪的缓存目录
 - [ ] 已读完本文件的硬性约束，尤其是双 exe、内嵌节点、兼容名称、README 禁区和 Git 红线
-- [ ] 若要改延迟探测、连接器识别或重连逻辑，已读 `docs/HANDOFF.md` 并对照源码
+- [ ] 若要改延迟探测、连接器识别、slot 缓存或重连逻辑，已读 `docs/HANDOFF.md` 并对照源码
 - [ ] 发版走标签触发的 Actions，不要 force push，不要手工改已发布 tag 的历史

@@ -1,12 +1,16 @@
 /// <summary>
-/// 1.0.10：何时重新 ClrMD 查找、如何合并 slot。纯逻辑，不碰进程内存，--selftest 会跑。
+/// 1.0.10–1.0.11：何时重新 ClrMD 查找、如何合并 slot、tracker 保龄与退避。纯逻辑，不碰进程内存，--selftest 会跑。
 /// 根因：同进程里只要还有一个源能读，旧逻辑就永不重扫；Rithmic 重连换了新
 /// ConnectorLatencyAdapter 后仍盯着旧地址，表现为“抓不到最新延迟”。
+/// 1.0.11：
+/// - 重发现后只裁剪不在新表里的 tracker 地址，保留既有地址的 ChangedAt（避免僵尸对象被洗白成 ok 60 秒）
+/// - 连续未发现新地址时按 5s → 15s → 30s → 60s → 120s 指数退避，既不丢重连窗口也不打满 ATAS
+/// - incompatible 过启动宽限期（15s）后停止循环扫堆；冷启动宽限期内允许重试
 /// </summary>
 internal static class Rescan
 {
     internal const long StaleMs = 60_000;
-    /// <summary>读失败 / 空 slot / 某一路行情源丢失或停滞时，隔这么久再完整查找。</summary>
+    /// <summary>读失败 / 空 slot / 某一路行情源丢失或停滞时的首次重查间隔。</summary>
     internal const long EmptyRetryMs = 5_000;
     /// <summary>两路都还新鲜时的保底重发现（防“旧对象仍在抖、新对象从未入库”）。</summary>
     internal const long PeriodicMs = 120_000;
@@ -14,21 +18,39 @@ internal static class Rescan
     internal const long SoftStaleMs = 15_000;
     /// <summary>两次完整查找最短间隔，避免 ClrMD 打满 ATAS。</summary>
     internal const long MinGapMs = 3_000;
+    /// <summary>ATAS 冷启动可能尚未加载 OFT.Platform.Core.dll，超过此时间仍找不到类型才锁定 incompatible。</summary>
+    internal const long IncompatibleGraceMs = 15_000;
+
+    /// <summary>连续重发现未找到新地址时的退避间隔：5s → 15s → 30s → 60s → 120s。</summary>
+    internal static long RetryDelayMs(int misses) => misses switch
+    {
+        <= 0 => EmptyRetryMs,
+        1 => 15_000,
+        2 => 30_000,
+        3 => 60_000,
+        _ => PeriodicMs,
+    };
+
+    /// <summary>是否已过启动宽限期且确认版本不兼容。</summary>
+    internal static bool IsIncompatibleNow(bool slotsEmpty, bool finderIncompatible, long processAgeMs) =>
+        slotsEmpty && finderIncompatible && processAgeMs >= IncompatibleGraceMs;
 
     /// <summary>
-    /// 是否该再跑一次 Finder.Find。sampleOk=false 或 slots 空：EmptyRetryMs；
-    /// 曾认出的行情源种类（dxFeed/Rithmic）现在读不到或已 stale：EmptyRetryMs；
-    /// 主读数 stale：EmptyRetryMs；否则 PeriodicMs 保底。
+    /// 是否该再跑一次 Finder.Find。
+    /// incompatible 超过启动宽限期后停止重扫；否则按 misses 退避或 PeriodicMs 保底。
     /// </summary>
     internal static bool NeedDiscover(
         long now, long lastDiscoverAt,
-        bool sampleOk, bool bestStale, bool kindGap, bool slotsEmpty)
+        bool sampleOk, bool bestStale, bool kindGap, bool slotsEmpty,
+        bool incompatible = false, long processAgeMs = IncompatibleGraceMs, int misses = 0)
     {
+        if (IsIncompatibleNow(slotsEmpty, incompatible, processAgeMs))
+            return false;
         long since = now - lastDiscoverAt;
         if (since < MinGapMs)
             return false;
         if (slotsEmpty || !sampleOk || kindGap || bestStale)
-            return since >= EmptyRetryMs;
+            return since >= RetryDelayMs(misses);
         return since >= PeriodicMs;
     }
 
@@ -37,6 +59,41 @@ internal static class Rescan
     /// </summary>
     internal static List<Slot> MergeSlots(List<Slot> previous, List<Slot> fresh) =>
         fresh.Count > 0 ? fresh : previous;
+
+    /// <summary>fresh 里是否出现了 previous 没有的新对象地址（用于重置退避计数）。</summary>
+    internal static bool HasNewSlot(IReadOnlyList<Slot> previous, IReadOnlyList<Slot> fresh)
+    {
+        if (fresh.Count == 0)
+            return false;
+        if (previous.Count == 0)
+            return true;
+        var prev = new HashSet<ulong>();
+        foreach (var s in previous)
+            prev.Add(s.Obj);
+        foreach (var s in fresh)
+            if (!prev.Contains(s.Obj))
+                return true;
+        return false;
+    }
+
+    /// <summary>
+    /// 1.0.11：只移出不在当前 slots 里的旧地址，保留存活地址原有的 ChangedAt。
+    /// 避免休市或断线时僵尸对象被 tracker.Clear() 洗白回 ChangedAgeMs=0 重新显示 60 秒 ok。
+    /// </summary>
+    internal static void PruneTracker<T>(Dictionary<ulong, T> tracker, IReadOnlyList<Slot> currentSlots)
+    {
+        if (tracker.Count == 0)
+            return;
+        var keep = new HashSet<ulong>();
+        foreach (var s in currentSlots)
+            keep.Add(s.Obj);
+        var drop = new List<ulong>();
+        foreach (var obj in tracker.Keys)
+            if (!keep.Contains(obj))
+                drop.Add(obj);
+        foreach (var obj in drop)
+            tracker.Remove(obj);
+    }
 
     /// <summary>
     /// 本轮能读到的地址。全部读失败时不动（交给 NeedDiscover）；有部分成功就丢掉读失败的孤儿。
@@ -137,7 +194,7 @@ internal static class Rescan
         return set;
     }
 
-    /// <summary>--selftest：换 PID / 同进程换连接器 / 读失败再恢复 / 旧值不得冒充新值。</summary>
+    /// <summary>--selftest：换 PID / 同进程换连接器 / 读失败再恢复 / 退避 / 保龄 / incompatible 宽限。</summary>
     internal static int SelfTest()
     {
         int bad = 0;
@@ -159,6 +216,25 @@ internal static class Rescan
             "empty after 5s");
         Check(!NeedDiscover(10_000, 6_000, sampleOk: false, bestStale: false, kindGap: false, slotsEmpty: true),
             "empty before 5s");
+
+        // 1.0.11：退避曲线 5s → 15s → 30s → 60s → 120s
+        Check(RetryDelayMs(0) == 5_000 && RetryDelayMs(1) == 15_000 && RetryDelayMs(2) == 30_000
+              && RetryDelayMs(3) == 60_000 && RetryDelayMs(4) == 120_000 && RetryDelayMs(9) == 120_000,
+            "backoff curve");
+        Check(!NeedDiscover(20_000, 10_000, sampleOk: true, bestStale: true, kindGap: false, slotsEmpty: false, misses: 1),
+            "miss=1 waits 15s");
+        Check(NeedDiscover(25_000, 10_000, sampleOk: true, bestStale: true, kindGap: false, slotsEmpty: false, misses: 1),
+            "miss=1 triggers at 15s");
+
+        // 1.0.11：incompatible 过宽限期后停止重扫；宽限期内继续重试
+        Check(!NeedDiscover(30_000, 0, sampleOk: false, bestStale: false, kindGap: false, slotsEmpty: true,
+                incompatible: true, processAgeMs: IncompatibleGraceMs),
+            "incompatible stops after grace");
+        Check(NeedDiscover(10_000, 0, sampleOk: false, bestStale: false, kindGap: false, slotsEmpty: true,
+                incompatible: true, processAgeMs: 6_000),
+            "incompatible retries during startup grace");
+        Check(!IsIncompatibleNow(true, true, 5_000) && IsIncompatibleNow(true, true, IncompatibleGraceMs),
+            "incompatible grace threshold");
 
         // 同进程：曾有 Rithmic，现在只剩新鲜 dxFeed → kind gap → 重查（模拟 Rithmic 重连换对象）
         var expected = new HashSet<string>(StringComparer.Ordinal) { "dxFeed", "Rithmic" };
@@ -193,6 +269,13 @@ internal static class Rescan
         Check(merged.Count == 1 && merged[0].Obj == 0x200, "replace drops orphan addr");
         Check(MergeSlots(oldSlots, new List<Slot>()).Count == 1 && MergeSlots(oldSlots, new List<Slot>())[0].Obj == 0x100,
             "empty fresh keeps previous");
+        Check(HasNewSlot(oldSlots, newSlots), "detects brand new slot");
+        Check(!HasNewSlot(oldSlots, new List<Slot> { new(0x100, 1, 240, 224, "Rithmic") }), "same addr is not new");
+
+        // 1.0.11：PruneTracker 保留存活对象原 ChangedAt，只清已消失地址
+        var tr = new Dictionary<ulong, long> { [0x100] = 1000L, [0x999] = 500L };
+        PruneTracker(tr, oldSlots);
+        Check(tr.Count == 1 && tr[0x100] == 1000L && !tr.ContainsKey(0x999), "prune keeps surviving age");
 
         // 部分读失败：丢掉读不到的；全失败不动
         var both = new List<Slot>
@@ -204,10 +287,11 @@ internal static class Rescan
         Check(dropped.Count == 1 && dropped[0].Obj == 0x200, "drop unread orphan");
         Check(DropUnread(both, new HashSet<ulong>()).Count == 2, "all unread keeps list");
 
-        // 换 PID：新进程没有 expected kinds，不误报 gap；KindsFrom 从新 slot 重建
+        // 换 PID：新进程没有 expected kinds，不误报 gap；expectedKinds 并集保留重连中的源
         Check(!KindGap(new HashSet<string>(), new[] { ("Rithmic", 50L) }), "new pid no expected");
-        var kinds = KindsFrom(newSlots);
-        Check(kinds.SetEquals(new[] { "Rithmic" }), "kinds from slots");
+        var kinds = KindsFrom(both);
+        kinds.UnionWith(KindsFrom(dropped));
+        Check(kinds.SetEquals(new[] { "dxFeed", "Rithmic" }), "union preserves expected kind across reconnect");
 
         Console.WriteLine(bad == 0 ? "selftest rescan ok" : $"selftest rescan failed={bad}");
         return bad;

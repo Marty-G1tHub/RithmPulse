@@ -6,7 +6,8 @@ using Microsoft.Diagnostics.Runtime;
 /// 找到行情延迟对象。诊断会话只用来拿方法表和字段偏移，随即放开。
 /// 随后按大约 60MB/s 读代际堆，读一块让一块，避免把机器打满。
 /// 1.0.9 起优先用 ClrMD 列出的全部 adapter 地址；列不出时才按方法表扫堆（读到正数或两个对象就停）。命中的段一并返回。
-/// exclude 里是已确认不再更新的旧对象地址，扫描时跳过它们，继续往后找（1.0 修复 S2）。
+/// 1.0.11：Last / Peak 改为记录 LiveField（对象地址 + 方法表 + 字段偏移 + 类型），由每秒 ReadSlot 实时重读；
+/// 去掉扫描期静态 Median 回填，避免行情断开归零后拿旧值顶替。
 /// </summary>
 internal static class Finder
 {
@@ -49,7 +50,7 @@ internal static class Finder
                 continue;
             feeds.TryGetValue(obj, out var feed);
             extras.TryGetValue(obj, out var extra);
-            slots.Add(new Slot(obj, shape.Mt, shape.MarketOff, shape.OrdersOff, feed ?? "", extra.Last, extra.Peak, extra.Median));
+            slots.Add(new Slot(obj, shape.Mt, shape.MarketOff, shape.OrdersOff, feed ?? "", extra.Last, extra.Peak));
             foreach (var r in ranges)
                 if (obj >= r.Start && obj < r.End && !hitRanges.Contains(r))
                     hitRanges.Add(r);
@@ -97,8 +98,6 @@ internal static class Finder
                 if (end > start)
                     ranges.Add((start, end));
             }
-            // 1.0.8：趁诊断会话还在，尽量认出每个 ConnectorLatencyAdapter 对应的连接器名，
-            // 以及能稳妥读到的 last / peak（读不到就空着，不猜）。
             DiscoverFeeds(runtime, shape.Mt, adapters, feeds, extras);
             Log($"layout {sw.ElapsedMilliseconds}ms ranges={ranges.Count} marketOff={shape.MarketOff} ordersOff={shape.OrdersOff} feeds={feeds.Count} extras={extras.Count}");
             return ranges.Count > 0;
@@ -111,10 +110,8 @@ internal static class Finder
     }
 
     /// <summary>
-    /// 1.0.9：用 ClrMD 枚举全部 ConnectorLatencyAdapter，记下地址；连接器名只收白名单关键词
-    /// （FeedName.LooksLikeFeed），沿引用链广度优先找，托管类型名里的 DxFeed / Rithmic 作旁证。
-    /// last/peak 只认字段名同时带 last|peak 和 latency|delay 的，或 TimeSpan。认不出就空着，不猜。
-    /// 每个 adapter 一行日志：地址、名字或 unnamed、依据。
+    /// 1.0.9–1.0.11：用 ClrMD 枚举全部 ConnectorLatencyAdapter，记下地址、白名单连接器名，
+    /// 以及可用于每秒实时读取的 Last / Peak 字段描述符（LiveField）。
     /// </summary>
     static void DiscoverFeeds(
         ClrRuntime runtime, ulong mt, List<ulong> adapters,
@@ -136,10 +133,10 @@ internal static class Finder
                 if (!string.IsNullOrEmpty(name))
                     feeds[obj.Address] = Sanitize(name!);
                 var extra = ExtrasFrom(obj);
-                if (extra.Last.HasValue || extra.Peak.HasValue || extra.Median.HasValue)
+                if (extra.Last.HasValue || extra.Peak.HasValue)
                     extras[obj.Address] = extra;
                 Log($"adapter 0x{obj.Address:x} feed={(string.IsNullOrEmpty(name) ? "unnamed" : Sanitize(name!))} via={via}"
-                    + $" last={extra.Last?.ToString() ?? "-"} peak={extra.Peak?.ToString() ?? "-"} median={extra.Median?.ToString() ?? "-"}");
+                    + $" last={(extra.Last.HasValue ? "live" : "-")} peak={(extra.Peak.HasValue ? "live" : "-")}");
             }
         }
         catch (Exception ex)
@@ -239,64 +236,84 @@ internal static class Finder
         s.Replace('\t', ' ').Replace('\r', ' ').Replace('\n', ' ').Trim();
 
     /// <summary>
-    /// 在 Adapter 及其一跳引用上找 last / peak / median。字段名必须同时像“最后/峰值”和“延迟”，
-    /// 或者是 median；TimeSpan 按毫秒，double/float/int 直接取。读不到就当没有。
+    /// 1.0.11：在 Adapter 及其一跳引用上定位 last / peak 的实时可读内存字段（LiveField）。
+    /// 不再保存扫描瞬间的静态数值，每秒由 ReadSlot 校验方法表后实时重读。
     /// </summary>
     static Extras ExtrasFrom(ClrObject obj)
     {
-        int? last = null, peak = null, median = null;
-        CollectNumeric(obj, ref last, ref peak, ref median, depth: 0);
-        return new Extras(last, peak, median);
+        LiveField? last = null, peak = null;
+        CollectLiveFields(obj, ref last, ref peak, depth: 0);
+        return new Extras(last, peak);
     }
 
-    static void CollectNumeric(ClrObject obj, ref int? last, ref int? peak, ref int? median, int depth)
+    static void CollectLiveFields(ClrObject obj, ref LiveField? last, ref LiveField? peak, int depth)
     {
-        if (!obj.IsValid || obj.Type == null || depth > 1)
+        if (!obj.IsValid || obj.Type == null || obj.Type.MethodTable == 0 || depth > 1)
             return;
+        ulong mt = obj.Type.MethodTable;
         foreach (ClrInstanceField field in obj.Type.Fields)
         {
             string fname = field.Name ?? "";
             try
             {
                 string kind = FeedName.ExtraKind(fname);
-                if (kind != "" && IsNumericElement(field.ElementType))
+                if (kind is "last" or "peak" && field.Offset >= 0 && IsNumericElement(field.ElementType))
                 {
                     int? ms = ReadNumericMs(obj, fname, field.ElementType);
-                    if (ms != null)
-                        AssignExtra(kind, ms.Value, ref last, ref peak, ref median);
+                    if (ms is >= 0 and <= 3_600_000)
+                        AssignField(kind, new LiveField(obj.Address, mt, field.Offset + 8, ElementKind(field.ElementType)),
+                            ref last, ref peak);
                 }
-                else if (kind != "" && field.Type?.Name == "System.TimeSpan")
+                else if (kind is "last" or "peak" && field.Offset >= 0 && field.Type?.Name == "System.TimeSpan")
                 {
-                    long ticks = obj.ReadValueTypeField(fname).ReadField<long>("_ticks");
-                    double ms = TimeSpan.FromTicks(ticks).TotalMilliseconds;
-                    if (ms >= 0 && ms < 3_600_000)
-                        AssignExtra(kind, (int)Math.Round(ms), ref last, ref peak, ref median);
+                    int ticksOff = FindTicksOffset(field.Type);
+                    if (ticksOff >= 0)
+                    {
+                        long ticks = obj.ReadValueTypeField(fname).ReadField<long>("_ticks");
+                        double ms = TimeSpan.FromTicks(ticks).TotalMilliseconds;
+                        if (ms >= 0 && ms < 3_600_000)
+                            AssignField(kind, new LiveField(obj.Address, mt, field.Offset + ticksOff + 8, 5),
+                                ref last, ref peak);
+                    }
                 }
                 else if (field.IsObjectReference && depth < 1)
                 {
                     ClrObject child = obj.ReadObjectField(fname);
                     if (child.IsValid && !child.IsNull && child.Type is { IsString: false })
-                        CollectNumeric(child, ref last, ref peak, ref median, depth + 1);
+                        CollectLiveFields(child, ref last, ref peak, depth + 1);
                 }
             }
             catch { }
         }
     }
 
-    static void AssignExtra(string kind, int ms, ref int? last, ref int? peak, ref int? median)
+    static int FindTicksOffset(ClrType tsType)
     {
-        if (ms is < 0 or > 3_600_000)
-            return;
+        foreach (var sub in tsType.Fields)
+            if (sub.Name == "_ticks" && sub.Offset >= 0)
+                return sub.Offset;
+        return -1;
+    }
+
+    static void AssignField(string kind, LiveField desc, ref LiveField? last, ref LiveField? peak)
+    {
         if (kind == "last" && last == null)
-            last = ms;
+            last = desc;
         else if (kind == "peak" && peak == null)
-            peak = ms;
-        else if (kind == "median" && median == null)
-            median = ms;
+            peak = desc;
     }
 
     static bool IsNumericElement(ClrElementType et) =>
         et is ClrElementType.Double or ClrElementType.Float or ClrElementType.Int32 or ClrElementType.Int64;
+
+    static byte ElementKind(ClrElementType et) => et switch
+    {
+        ClrElementType.Double => 1,
+        ClrElementType.Float => 2,
+        ClrElementType.Int32 => 3,
+        ClrElementType.Int64 => 4,
+        _ => 0,
+    };
 
     static int? ReadNumericMs(ClrObject obj, string fname, ClrElementType et)
     {
@@ -449,11 +466,9 @@ internal static class Finder
                             feed = found;
                         Extras extra = default;
                         extras?.TryGetValue(obj, out extra);
-                        slots.Add(new Slot(obj, shape.Mt, shape.MarketOff, shape.OrdersOff, feed, extra.Last, extra.Peak, extra.Median));
+                        slots.Add(new Slot(obj, shape.Mt, shape.MarketOff, shape.OrdersOff, feed, extra.Last, extra.Peak));
                         if (!hitRanges.Contains((start, end)))
                             hitRanges.Add((start, end));
-                        // 正数可以直接用。还是 0 时，两个对象到手也就够了：
-                        // 它们相距大约 20KB，剩下的堆里没有第三个。
                         bool live = market > 0 && market < 3_600_000;
                         if (live || slots.Count >= 2)
                         {
@@ -558,14 +573,17 @@ internal static class Finder
 
 internal readonly record struct Shape(ulong Mt, int MarketOff, int OrdersOff, int LevelOff, int VisibleOff);
 
-internal readonly record struct Extras(int? Last, int? Peak, int? Median);
+/// <summary>1.0.11：可用于 1Hz ReadProcessMemory 实时重读的字段描述符（读前校验对象方法表）。</summary>
+internal readonly record struct LiveField(ulong Obj, ulong Mt, int Offset, byte Kind);
+
+internal readonly record struct Extras(LiveField? Last, LiveField? Peak);
 
 internal readonly record struct ScanResult(List<Slot> Slots, Shape Shape, List<(ulong Start, ulong End)> Ranges)
 {
     internal static ScanResult Empty { get; } = new(new List<Slot>(), default, new List<(ulong, ulong)>());
 }
 
-/// <summary>1.0.8：Feed / Last / Peak / Median 能认出就带上；认不出保持空，不猜。1.0.9：Feed 只收白名单名字。</summary>
+/// <summary>1.0.11：Feed 只收白名单名字；Last / Peak 为实时读取的 LiveField（不缓存冻结快照）。</summary>
 internal readonly record struct Slot(
     ulong Obj, ulong Mt, int MarketOff, int OrdersOff,
-    string Feed = "", int? Last = null, int? Peak = null, int? Median = null);
+    string Feed = "", LiveField? Last = null, LiveField? Peak = null);

@@ -82,16 +82,18 @@ def explain(
     if state == "scanning":
         took = _secs(snap.get("probe_state_sec"))
         return Reason("scanning", f"正在扫描 ATAS 内存（{took}）" if took else "正在扫描 ATAS 内存",
-                      "第一次在 ATAS 进程里找延迟对象，通常几秒到一分钟。扫描期间显示 app 日志里的延迟。")
+                      "正在 ATAS 进程里查找延迟对象，通常几秒到十余秒。扫描期间显示 app 日志里的延迟。")
     if state == "not_found":
         return Reason("not_found", "内存里还没找到延迟对象，稍后重新扫描",
-                      "探针在 ATAS 内存里没找到可用的延迟对象（可能行情连接（Rithmic / dxFeed）还没建立，或对象刚被移动），每分钟重新扫描一次。")
+                      "探针在 ATAS 内存里没找到可用的延迟对象（可能行情连接（Rithmic / dxFeed）还没建立，或对象刚被移动），"
+                      "会自动退避重试重新扫描（5 秒起）。")
     if state == "zero":
         return Reason("zero", "行情未连接（内存读数为 0）",
                       "找到了延迟对象，但读数是 0，说明 ATAS 的行情连接还没收到数据。连上行情后自动切到实时数。")
     if state == "stale":
         return Reason("stale", "内存读数 1 分钟没变化（数值停滞），正在重新查找",
-                      "读到的延迟一分钟都没变，可能连接已断或对象已失效。探针会跳过旧对象重新查找，期间用 app 日志的值。")
+                      "读到的延迟一分钟都没变，可能连接已断、休市或对象已失效。探针会自动重新查找新的延迟对象"
+                      "（并保留停滞状态，不会把旧数冒充成实时数），期间用 app 日志的值。")
     if state == "error":
         err = _clip(last_log)
         return Reason("error", f"探针出错（{err}）" if err else "探针出错",

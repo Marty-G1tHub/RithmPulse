@@ -12,6 +12,9 @@ def test_sntp_offset_math():
     server = 1000.6  # 服务器比本机快 0.5 秒（往返 0.2 秒）
     packet = bytes(32) + sntp._to_ntp(server) + sntp._to_ntp(server)
     assert abs(sntp.offset_from_packet(packet, t1, t4) - 0.5) < 1e-6
+    offset, rtt = sntp.offset_and_rtt_from_packet(packet, t1, t4)
+    assert abs(offset - 0.5) < 1e-6 and abs(rtt - 0.2) < 1e-6
+    assert sntp.SERVERS[0] == "sntp.atas.net"
 
 
 def test_sntp_rejects_short_packet():

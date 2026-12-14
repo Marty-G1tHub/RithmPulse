@@ -1,18 +1,12 @@
 """节点测速（1.0.4 起）：对 ATAS 的 Rithmic 节点测 ICMP ping 和 TCP 6450 连接时间，给出推荐。
 
-算法与 Marty 的 bat 脚本一致：每个节点 ping 10 次（平均 / 最小 / 最大 / 丢包），
+算法与原脚本一致：每个节点 ping 10 次（平均 / 最小 / 最大 / 丢包），
 TCP 连 3 次 6450 端口（超时 1500 ms），评分 = 平均 ping + 丢包% × 20 + TCP 平均 × 0.1，
 TCP 全部失败再加 10000，评分最低的推荐。只读建议，不改 ATAS 的任何设置。
 
-与脚本不同的地方（脚本里 ping 不通一律记 999999，节点等于不可用）：
-- 所有节点都收不到 ICMP 回复（被防火墙 / 代理拦截，或系统 ICMP 接口不可用），但 TCP 能连：
-  改为只按 TCP 评分，评分 = TCP 平均 + TCP 失败% × 20（“仅 TCP”模式），并在结果里说明。
-- 其他节点 ping 得通、只有这个节点 ping 不通但 TCP 能连：评分 = 5000 + TCP 平均，
-  排在所有 ping 得通的节点之后、TCP 连不上的节点（≥10000）之前。
-- ping 和 TCP 都不通：999999，不推荐。
-
 ICMP 用 Windows 的 IcmpSendEcho（iphlpapi，普通权限即可，不弹 ping.exe 窗口）；
 TCP 用 socket，计时用 time.perf_counter（单调时钟）。纯标准库。
+1.0.11：NodeResult 新增 tcp_med / ping_jitter / tcp_jitter 指标，供测速窗口与 Rithmic 网关评分展示抖动与抗冷启动尖峰。
 """
 from __future__ import annotations
 
@@ -20,6 +14,7 @@ import ipaddress
 import json
 import os
 import socket
+import statistics
 import struct
 import tempfile
 import threading
@@ -84,11 +79,7 @@ def load_config() -> Config:
 
 
 class IcmpPinger:
-    """Windows IcmpSendEcho。普通用户权限即可，不需要原始套接字，也不启动 ping.exe。
-
-    只读回复缓冲区开头 12 字节（Address、Status、RoundTripTime），
-    32 / 64 位的 ICMP_ECHO_REPLY 在这几个字段上布局相同。
-    """
+    """Windows IcmpSendEcho。普通用户权限即可，不需要原始套接字，也不启动 ping.exe。"""
 
     REPLY_SIZE = 256
     PAYLOAD = b"RithmPulse-nodetest-0123456789ab"  # 32 字节，与 Windows ping 默认一样
@@ -118,7 +109,7 @@ class IcmpPinger:
 
     def ping(self, ip: str, timeout_ms: int) -> float | None:
         """一次 echo。返回往返毫秒数（系统给整数毫秒），超时或不可达返回 None。"""
-        addr = struct.unpack("<I", socket.inet_aton(ip))[0]  # 网络字节序原样放进 ULONG
+        addr = struct.unpack("<I", socket.inet_aton(ip))[0]
         count = self._lib.IcmpSendEcho(
             self._handle, addr, self._payload, len(self.PAYLOAD), None, self._reply, self.REPLY_SIZE, timeout_ms
         )
@@ -206,6 +197,10 @@ class NodeResult:
         return round(max(self.pings), 1) if self.pings else None
 
     @property
+    def ping_jitter(self) -> float | None:
+        return round(max(self.pings) - min(self.pings), 1) if len(self.pings) >= 2 else None
+
+    @property
     def loss(self) -> float:
         if not self.ping_sent:
             return 100.0
@@ -216,8 +211,16 @@ class NodeResult:
         return round(sum(self.tcp) / len(self.tcp), 1) if self.tcp else None
 
     @property
+    def tcp_med(self) -> float | None:
+        return round(statistics.median(self.tcp), 1) if self.tcp else None
+
+    @property
     def tcp_min(self) -> float | None:
         return round(min(self.tcp), 1) if self.tcp else None
+
+    @property
+    def tcp_jitter(self) -> float | None:
+        return round(max(self.tcp) - min(self.tcp), 1) if len(self.tcp) >= 2 else None
 
     @property
     def tcp_fail(self) -> float:
@@ -227,7 +230,7 @@ class NodeResult:
 
 
 def script_score(avg_ping: float | None, loss: float, tcp_avg: float | None) -> float:
-    """与 bat 脚本完全相同的评分。"""
+    """与原脚本完全相同的评分。"""
     if avg_ping is None:
         return UNUSABLE
     score = float(avg_ping) + float(loss) * 20.0
@@ -269,12 +272,7 @@ FAKE_IP = ipaddress.IPv4Network("198.18.0.0/15")  # Clash / sing-box fake-ip 默
 
 
 def proxy_suspicion(r: NodeResult) -> str:
-    """看起来像被代理 / TUN 截走时，返回一句原因；否则空字符串。
-
-    - 解析到 198.18.0.0/15：Clash / sing-box 的 fake-ip。
-    - 连公网服务器的 TCP 握手 < 2 ms：物理上不可能，握手是和本机代理完成的。
-    - TCP 平均比最小 ping 还快一半以上（ping ≥ 10 ms 时）：TCP 被本机或近处的代理接住了。
-    """
+    """看起来像被代理 / TUN 截走时，返回一句原因；否则空字符串。"""
     try:
         if r.ip and ipaddress.IPv4Address(r.ip) in FAKE_IP:
             return f"{r.host} 解析到 {r.ip}（fake-ip 网段）"
@@ -354,7 +352,8 @@ class Report:
             "reason": self.reason(),
             "proxy": bool(self.proxy_suspects),
             "rows": [
-                {"name": r.name, "host": r.host, "avg": r.avg_ping, "loss": r.loss, "tcp": r.tcp_avg, "score": r.score}
+                {"name": r.name, "host": r.host, "avg": r.avg_ping, "loss": r.loss, "tcp": r.tcp_avg,
+                 "jitter": r.ping_jitter, "score": r.score}
                 for r in self.results
             ],
         }
