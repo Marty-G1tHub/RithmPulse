@@ -49,6 +49,9 @@ internal static class Rescan
         long since = now - lastDiscoverAt;
         if (since < MinGapMs)
             return false;
+        // 冷启动宽限期内 incompatible 不退避：固定 5s 重试，避免退避把重试推过宽限期提前锁死
+        if (slotsEmpty && incompatible && processAgeMs < IncompatibleGraceMs)
+            return since >= EmptyRetryMs;
         if (slotsEmpty || !sampleOk || kindGap || bestStale)
             return since >= RetryDelayMs(misses);
         return since >= PeriodicMs;
@@ -235,6 +238,19 @@ internal static class Rescan
             "incompatible retries during startup grace");
         Check(!IsIncompatibleNow(true, true, 5_000) && IsIncompatibleNow(true, true, IncompatibleGraceMs),
             "incompatible grace threshold");
+        // 冷启动 5s/10s/15s：宽限期内 misses 退避不生效，固定 5s 重试；满 15s 锁死
+        Check(NeedDiscover(5_000, 0, sampleOk: false, bestStale: false, kindGap: false, slotsEmpty: true,
+                incompatible: true, processAgeMs: 5_000, misses: 1),
+            "cold start retry at 5s despite misses");
+        Check(NeedDiscover(10_000, 5_000, sampleOk: false, bestStale: false, kindGap: false, slotsEmpty: true,
+                incompatible: true, processAgeMs: 10_000, misses: 2),
+            "cold start retry at 10s despite misses");
+        Check(!NeedDiscover(9_000, 5_000, sampleOk: false, bestStale: false, kindGap: false, slotsEmpty: true,
+                incompatible: true, processAgeMs: 9_000, misses: 1),
+            "cold start waits full 5s");
+        Check(!NeedDiscover(15_000, 10_000, sampleOk: false, bestStale: false, kindGap: false, slotsEmpty: true,
+                incompatible: true, processAgeMs: 15_000, misses: 2),
+            "cold start locks at 15s");
 
         // 同进程：曾有 Rithmic，现在只剩新鲜 dxFeed → kind gap → 重查（模拟 Rithmic 重连换对象）
         var expected = new HashSet<string>(StringComparer.Ordinal) { "dxFeed", "Rithmic" };

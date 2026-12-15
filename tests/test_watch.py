@@ -47,6 +47,40 @@ def test_blank_snapshot_paints():
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows only")
+def test_find_window_by_prefix_skips_invisible():
+    import winproc
+
+    class FakeFn:
+        def __init__(self, fn):
+            self.fn = fn
+            self.argtypes = None
+            self.restype = None
+
+        def __call__(self, *a):
+            return self.fn(*a)
+
+    titles = {1: "RithmPulse hidden", 2: "RithmPulse 1.0.11"}
+    visible = {1: False, 2: True}
+
+    class FakeUser32:
+        EnumWindows = FakeFn(lambda cb, lp: [cb(h, lp) for h in titles] and True)
+        GetWindowTextLengthW = FakeFn(lambda h: len(titles[h]))
+        IsWindowVisible = FakeFn(lambda h: visible[h])
+
+        @staticmethod
+        def _get_text(h, buf, n):
+            buf.value = titles[h]
+            return len(titles[h])
+
+        GetWindowTextW = FakeFn(_get_text)
+
+    # EnumWindows 需在回调返回 False 时停；上面简化版会遍历全部，但 found 只被可见窗口设置
+    assert winproc._find_window_by_prefix(FakeUser32(), ("RithmPulse",)) == 2
+    visible[2] = False
+    assert winproc._find_window_by_prefix(FakeUser32(), ("RithmPulse",)) is None
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows only")
 def test_winproc_real():
     import winproc
 
