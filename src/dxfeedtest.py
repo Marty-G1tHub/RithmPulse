@@ -148,8 +148,9 @@ def score(r: DxResult) -> float:
 
 
 def _mixed_market_methods(results: list[DxResult]) -> bool:
-    methods = {r.node.method for r in results if r.eligible}
-    return len(methods) > 1
+    """仅直连 tls 与 tcp 同时可用才算跨协议同口径；代理 tls 按 2-RTT score 排，不触发 1-RTT 文案。"""
+    methods = {r.node.method for r in results if r.eligible and not r.proxy}
+    return "tls" in methods and "tcp" in methods
 
 
 def _rank_key(r: DxResult, mixed: bool) -> tuple[float, float]:

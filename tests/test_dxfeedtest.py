@@ -110,6 +110,23 @@ def test_tcp_only_6450_apples_to_apples_1rtt_and_proxy():
     assert rep.best.port == 6450 and "按 1-RTT TCP 中位数同口径比较" in rep.reason()
 
 
+def test_mixed_methods_requires_direct_tls_and_tcp():
+    """443 全代理 + 6450 直连：不触发 1-RTT 同口径文案；直连 tls+tcp 才触发。"""
+    tls = DxResult(DxNode("dx", "h", 443, "tls", "market"), ip="198.18.0.9",
+                   tcp=[1.0], tls=[380.0], tcp_sent=1, tls_sent=1, proxy="fake-ip")
+    tcp = DxResult(DxNode("six", "54.93.62.212", 6450, "tcp", "market"),
+                   tcp=[180.0], tcp_sent=1)
+    for r in (tls, tcp):
+        r.score = dxfeedtest.score(r)
+    assert tls.eligible and tcp.eligible
+    assert not dxfeedtest._mixed_market_methods([tls, tcp])
+    rep = dxfeedtest.DxReport([tls, tcp], "2026-11-05 09:30:00")
+    assert "1-RTT" not in rep.reason()
+    tls.proxy = ""
+    assert dxfeedtest._mixed_market_methods([tls, tcp])
+    assert "按 1-RTT TCP 中位数同口径比较" in rep.reason()
+
+
 def test_fake_ip_is_flagged_but_tls_still_counts():
     dns = dict(DNS, **{"get-prod-dxlink-rt.dxfeed.com": "198.18.0.9"})
     rep = _run({"198.18.0.9": (0.4, 369.0, "")}, dns=dns)
