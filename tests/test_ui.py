@@ -581,3 +581,115 @@ def test_dxfeed_only_status_word(app):
     app.snap = snap
     app._paint()
     assert app.status_word.cget("text") == "dxFeed 已连接"
+
+
+# ------------------------------------------------------------ paper-ink-ui 令牌与控件
+
+def test_paper_ink_tokens_locked():
+    import theme
+
+    colors = {
+        "BG": "#EBE8E1", "SURFACE": "#F6F4EE", "INK": "#161513", "ACCENT": "#243F38",
+        "UPDATE": "#8C4620", "OK": "#3A5A47", "MUTED": "#7A756C", "FAINT": "#A8A398",
+        "LINE": "#D4CFC5", "HAIR": "#C9C3B8", "ACCENT_SOFT": "#E3E8E5", "SELECT": "#E4E7E1",
+        "ON_ACCENT": "#F4F1EA", "ACCENT_HOVER": "#1B322C",
+    }
+    assert {name: getattr(theme, name) for name in colors} == colors
+    assert not hasattr(theme, "PAPER")  # 已改名 ON_ACCENT，不留别名凑第十五色
+    assert (theme.CONTROL_H, theme.DETAIL_W, theme.ROW_H) == (34, 300, 56)
+    assert (theme.SELECT_BAR_W, theme.HOVER_BAR_W, theme.HAIRLINE_H, theme.SCROLLBAR_W) == (3, 2, 1, 8)
+    assert (theme.PAGE_PAD, theme.DETAIL_PAD, theme.DETAIL_WRAP) == (32, 24, 252)
+    assert (theme.ROW_PAD_L, theme.ROW_PAD_R, theme.BTN_X, theme.CHIP_X, theme.TOOL_GAP) == (20, 16, 16, 12, 8)
+    assert (theme.TYPE_DISPLAY, theme.TYPE_TITLE, theme.TYPE_ROW_NAME) == (26, 15, 11)
+    assert (theme.TYPE_BODY, theme.TYPE_CAPTION, theme.TYPE_MONO, theme.TYPE_MONO_DETAIL) == (10, 9, 9, 10)
+
+
+def test_bare_color_values_only_in_theme():
+    import re
+    from pathlib import Path
+
+    src = Path(__file__).resolve().parent.parent / "src"
+    offenders = []
+    for path in sorted(src.glob("*.py")):
+        if path.name == "theme.py":
+            continue
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if re.search(r"#[0-9A-Fa-f]{6}\b", line):
+                offenders.append(f"{path.name}:{lineno}")
+    assert offenders == []
+
+
+def test_flat_button_types_disabled_and_keyboard(app):
+    import theme
+    from theme import FlatButton
+
+    clicks = []
+    normal = FlatButton(app.root, "普通", command=lambda: clicks.append("n"), fixed_h=34)
+    accent = FlatButton(app.root, "主操作", command=lambda: clicks.append("a"), accent=True, fixed_h=34)
+    ghost = FlatButton(app.root, "幽灵", command=lambda: clicks.append("g"), ghost=True, fixed_h=34)
+    for btn in (normal, accent, ghost):
+        btn.pack(side="left")
+    app.root.update()
+    assert (normal.cget("bg"), normal.cget("fg")) == (theme.SURFACE, theme.INK)
+    assert (accent.cget("bg"), accent.cget("fg")) == (theme.ACCENT, theme.ON_ACCENT)
+    assert (ghost.cget("bg"), ghost.cget("fg")) == (theme.BG, theme.INK)
+    assert normal.winfo_height() == accent.winfo_height() == ghost.winfo_height() == 34
+    # 键盘激活
+    accent.focus_set()
+    app.root.update()
+    accent.event_generate("<Return>")
+    app.root.update()
+    assert clicks == ["a"]
+    # 真禁用：变淡、不响应键盘、不进 Tab 序、state 兼容读写
+    accent.configure(state="disabled")
+    assert str(accent.cget("state")) == "disabled"
+    assert (accent.cget("bg"), accent.cget("fg")) == (theme.SELECT, theme.FAINT)
+    assert int(accent.cget("takefocus")) == 0
+    accent.event_generate("<Return>")
+    app.root.update()
+    assert clicks == ["a"]
+    accent.configure(state="normal")
+    assert str(accent.cget("state")) == "normal"
+    assert accent.cget("bg") == theme.ACCENT
+
+
+def test_main_window_paper_ink_layout(app):
+    import theme
+    import uistate
+
+    app.root.update()
+    control_h = uistate.scale(theme.CONTROL_H, app.dpi)
+    # 控件等高：节点测速按钮与来源芯片同取 controlH
+    assert app.test_btn.winfo_height() == control_h
+    assert app.chip_box.winfo_height() == control_h
+    # 页边距 space.page=32，书页容器与页脚同左基准线
+    assert app.body.winfo_x() == theme.PAGE_PAD
+    assert app.foot.winfo_x() == theme.PAGE_PAD
+    assert app.body.cget("highlightbackground") == theme.LINE
+    # 册页定宽 size.detail（按 DPI 缩放），列表拿剩余宽度
+    assert app.page.winfo_width() == uistate.scale(theme.DETAIL_W, app.dpi)
+    assert app.list.winfo_width() > app.page.winfo_width()
+    # 选中行 accent 竖条存在（Canvas 上有 ACCENT 填充矩形）
+    fills = {app.list.itemcget(item, "fill") for item in app.list.find_all()}
+    assert theme.ACCENT in fills and theme.SELECT in fills
+
+
+def test_nodewin_paper_ink_layout(app):
+    import theme
+    import uistate
+
+    app.nodetest_tools = _node_tools()
+    app.open_nodetest()
+    win = app.nodewin
+    assert _wait(app, lambda: _done(win))
+    app.root.update()
+    control_h = uistate.scale(theme.CONTROL_H, app.dpi)
+    # 一屏一个实心 accent：重新测速 accent 型，关闭普通型，两者等高
+    assert win.rerun.winfo_height() == win.close_btn.winfo_height() == control_h
+    assert (win.rerun.cget("bg"), win.rerun.cget("fg")) == (theme.ACCENT, theme.ON_ACCENT)
+    assert (win.close_btn.cget("bg"), win.close_btn.cget("fg")) == (theme.SURFACE, theme.INK)
+    # Quiet 滚动条与书页式结果区外框
+    assert str(win.vbar.cget("style")) == "Quiet.Vertical.TScrollbar"
+    assert win.scroll.cget("highlightbackground") == theme.LINE
+    assert win.scroll.winfo_x() == theme.PAGE_PAD
+    win.close()
