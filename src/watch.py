@@ -25,13 +25,39 @@ from theme import (
     ACCENT,
     ACCENT_SOFT,
     BG,
+    BUSY_GAP,
+    CHIP_X,
+    CONTROL_H,
+    DETAIL_PAD,
+    DETAIL_W,
+    DETAIL_WRAP,
     FAINT,
+    FOOT_Y,
+    HAIR,
+    HEAD_Y,
+    HOVER_BAR_W,
     INK,
+    LINE,
     MUTED,
     OK,
+    PAGE_PAD,
+    ROW_H,
+    ROW_PAD_L,
+    ROW_PAD_R,
     SELECT,
+    SELECT_BAR_W,
     SURFACE,
+    TOOL_GAP,
+    TOOL_Y,
+    TYPE_BODY,
+    TYPE_CAPTION,
+    TYPE_DISPLAY,
+    TYPE_MONO,
+    TYPE_MONO_DETAIL,
+    TYPE_ROW_NAME,
+    TYPE_TITLE,
     UPDATE,
+    FlatButton,
     Hairline,
     enable_dpi,
     font_cjk,
@@ -130,9 +156,9 @@ def sources_detail(snap: dict) -> str:
 
 
 class WatchApp:
-    ROW = 64  # 100% 缩放下的标准行高（像素），实际按 DPI 放大
+    ROW = ROW_H  # size.row 标准行高（100% 缩放），实际按 DPI 放大
     ROW_MIN = 44  # 窗口太矮时压缩到的最小行高（两行文字）
-    PAGE_W = 320  # 右侧详情栏宽度（100% 缩放）
+    PAGE_W = DETAIL_W  # size.detail 右侧册页定宽（100% 缩放），weight 为零
 
     def __init__(self, root: tk.Tk, state: dict | None = None) -> None:
         self.root = root
@@ -162,6 +188,7 @@ class WatchApp:
         self._events: queue.Queue = queue.Queue()
         self._last_size = (0, 0)
         self._list_drawn = None
+        self._hover = -1  # 未选中行 hover 竖线所在行，-1 为无
         root.title(window_title())
         root.configure(bg=BG)
         self._apply_geometry(state)
@@ -210,85 +237,106 @@ class WatchApp:
             pass
 
     def _build(self) -> None:
+        # 顶栏：应用名 type.display，右侧版本/地区与主操作底对齐；不放状态色
         top = tk.Frame(self.root, bg=BG)
-        top.pack(fill="x", padx=28, pady=(18, 10))
-        tk.Label(top, text="Rithmic", bg=BG, fg=INK, font=font_display(20)).pack(side="left")
-        self.sub = tk.Label(top, text="", bg=BG, fg=MUTED, font=font_cjk(10))
-        self.sub.pack(side="right", pady=(8, 0))
-        # 1.0.4：节点测速按钮（Ctrl+T），按需测，不常驻
-        self.test_btn = tk.Label(top, text="节点测速", bg=SELECT, fg=INK, font=font_cjk(9), padx=10, pady=3,
-                                 cursor="hand2")
-        self.test_btn.pack(side="right", padx=(0, 16), pady=(8, 0))
-        self.test_btn.bind("<Button-1>", lambda e: self.open_nodetest())
-        Hairline(self.root).pack(fill="x")
+        top.pack(fill="x", padx=PAGE_PAD, pady=HEAD_Y)
+        tk.Label(top, text="Rithmic", bg=BG, fg=INK, font=font_display(TYPE_DISPLAY)).pack(side="left")
+        control_h = uistate.scale(CONTROL_H, self.dpi)
+        # 节点测速（Ctrl+T）：普通型 FlatButton，与工具区芯片同取 controlH 等高
+        self.test_btn = FlatButton(top, "节点测速", command=lambda: self.open_nodetest(), fixed_h=control_h)
+        self.test_btn.pack(side="right")
+        self.sub = tk.Label(top, text="", bg=BG, fg=MUTED, font=font_cjk(TYPE_CAPTION))
+        self.sub.pack(side="right", padx=(0, TOOL_GAP * 2), pady=(0, TOOL_GAP))
+        Hairline(self.root).pack(fill="x", padx=PAGE_PAD)
 
+        # 工具区：左状态与延迟，右来源芯片与登陆时长；芯片与按钮等高
         tool = tk.Frame(self.root, bg=BG)
-        tool.pack(fill="x", padx=28, pady=12)
-        # 右侧是非重点：来源芯片、登陆时长。先占位，避免和左侧数字叠在一起。
+        tool.pack(fill="x", padx=PAGE_PAD, pady=TOOL_Y)
         since_box = tk.Frame(tool, bg=BG)
         since_box.pack(side="right")
-        tk.Label(since_box, text="登陆时长", bg=BG, fg=FAINT, font=font_cjk(9)).pack(side="left")
-        # 宽 9 个字符：会话超过 100 小时（“123:45:67”）时不再被截掉最左一位
-        self.since = tk.Label(since_box, text="—", bg=BG, fg=MUTED, font=font_mono(10), width=9, anchor="e")
-        self.since.pack(side="left", padx=(8, 0))
+        tk.Label(since_box, text="登陆时长", bg=BG, fg=FAINT, font=font_cjk(TYPE_CAPTION)).pack(
+            side="left", pady=(TOOL_GAP, 0))
+        # 宽 9 个字符：会话超过 100 小时（"123:45:67"）时不再被截掉最左一位
+        self.since = tk.Label(since_box, text="—", bg=BG, fg=MUTED, font=font_mono(TYPE_MONO_DETAIL),
+                              width=9, anchor="e")
+        self.since.pack(side="left", padx=(TOOL_GAP, 0), pady=(TOOL_GAP - 1, 0))
         self._since_text = ""
-        self.chip = tk.Label(tool, text="等待延迟", bg=SELECT, fg=MUTED, font=font_cjk(9), padx=10, pady=4)
-        self.chip.pack(side="right", padx=(0, 18))
+        import tkinter.font as tkfont
+
+        chip_w = tkfont.Font(font=font_cjk(TYPE_CAPTION)).measure("实时延迟") + CHIP_X * 2
+        chip_box = tk.Frame(tool, bg=SELECT, height=control_h, width=chip_w)
+        chip_box.pack(side="right", padx=(0, TOOL_GAP * 2))
+        chip_box.pack_propagate(False)
+        self.chip = tk.Label(chip_box, text="等待延迟", bg=SELECT, fg=MUTED,
+                             font=font_cjk(TYPE_CAPTION), padx=CHIP_X)
+        self.chip.pack(fill="both", expand=True)
+        self.chip_box = chip_box
         focus = tk.Frame(tool, bg=BG)
         focus.pack(side="left")
-        self.status_word = tk.Label(focus, text="", bg=BG, fg=INK, font=font_cjk(14))
-        self.status_word.pack(side="left")
-        self.lat_caption = tk.Label(focus, text="延迟", bg=BG, fg=MUTED, font=font_cjk(10))
-        self.lat_caption.pack(side="left", padx=(18, 8))
-        self.lat_value = tk.Label(focus, text="—", bg=BG, fg=INK, font=font_cjk(14))
-        self.lat_value.pack(side="left")
+        self.status_word = tk.Label(focus, text="", bg=BG, fg=INK, font=font_cjk(TYPE_TITLE, "bold"))
+        self.status_word.pack(side="left", pady=(TOOL_GAP - 2, 0))
+        self.lat_caption = tk.Label(focus, text="延迟", bg=BG, fg=MUTED, font=font_cjk(TYPE_BODY))
+        self.lat_caption.pack(side="left", padx=(TOOL_GAP * 2, TOOL_GAP), pady=(TOOL_GAP, 0))
+        self.lat_value = tk.Label(focus, text="—", bg=BG, fg=INK, font=font_cjk(TYPE_TITLE, "bold"))
+        self.lat_value.pack(side="left", pady=(TOOL_GAP - 2, 0))
 
-        body = tk.Frame(self.root, bg=BG)
-        body.pack(fill="both", expand=True, padx=28, pady=(0, 8))
+        # 书页主体：目录与册页同一 SURFACE 容器，外框 Hairline，中间贯通竖 Hairline
+        body = tk.Frame(self.root, bg=SURFACE, highlightthickness=1, highlightbackground=LINE,
+                        highlightcolor=LINE)
+        body.pack(fill="both", expand=True, padx=PAGE_PAD, pady=(0, BUSY_GAP))
         body.grid_columnconfigure(0, weight=1)
         page_w = uistate.scale(self.PAGE_W, self.dpi)
-        body.grid_columnconfigure(1, weight=0, minsize=page_w)
+        body.grid_columnconfigure(1, weight=0, minsize=1)
+        body.grid_columnconfigure(2, weight=0, minsize=page_w)
         body.grid_rowconfigure(0, weight=1)
+        self.body = body
 
         self.list = tk.Canvas(body, bg=SURFACE, highlightthickness=0, bd=0, cursor="hand2", takefocus=0)
-        self.list.grid(row=0, column=0, sticky="nsew", padx=(0, 16))
+        self.list.grid(row=0, column=0, sticky="nsew")
         self.list.bind("<Configure>", self._on_list_configure)
         self.list.bind("<Button-1>", self._on_click)
+        self.list.bind("<Motion>", self._on_list_motion)
+        self.list.bind("<Leave>", self._on_list_leave)
+        spine = tk.Frame(body, bg=LINE, width=1, highlightthickness=0)
+        spine.grid(row=0, column=1, sticky="ns")
+        spine.grid_propagate(False)
 
         page = tk.Frame(body, bg=SURFACE, width=page_w)
         self.page = page
-        page.grid(row=0, column=1, sticky="nsew")
+        page.grid(row=0, column=2, sticky="nsew")
         page.grid_propagate(False)
         page.grid_columnconfigure(0, weight=1)
         page.grid_rowconfigure(3, weight=1)
-        self.page_title = tk.Label(page, text="", bg=SURFACE, fg=INK, font=font_cjk(16), anchor="w")
-        self.page_title.grid(row=0, column=0, sticky="ew", padx=22, pady=(22, 6))
+        self.page_title = tk.Label(page, text="", bg=SURFACE, fg=INK,
+                                   font=font_cjk(TYPE_TITLE, "bold"), anchor="w")
+        self.page_title.grid(row=0, column=0, sticky="ew", padx=DETAIL_PAD, pady=(DETAIL_PAD, 6))
         focus_page = tk.Frame(page, bg=SURFACE)
-        focus_page.grid(row=1, column=0, sticky="ew", padx=22, pady=(0, 12))
+        focus_page.grid(row=1, column=0, sticky="ew", padx=DETAIL_PAD, pady=(0, 12))
         focus_page.grid_columnconfigure(0, weight=1)
-        self.page_status = tk.Label(focus_page, text="", bg=SURFACE, fg=INK, font=font_cjk(14), anchor="w")
+        self.page_status = tk.Label(focus_page, text="", bg=SURFACE, fg=INK,
+                                    font=font_cjk(TYPE_TITLE, "bold"), anchor="w")
         self.page_status.grid(row=0, column=0, sticky="ew")
         self.page_reason = tk.Label(
             focus_page,
             text="",
             bg=SURFACE,
             fg=UPDATE,
-            font=font_cjk(10),
+            font=font_cjk(TYPE_BODY),
             anchor="w",
             justify="left",
-            wraplength=page_w - uistate.scale(50, self.dpi),
+            wraplength=uistate.scale(DETAIL_WRAP, self.dpi),
         )
         self.page_reason.grid(row=1, column=0, sticky="ew", pady=(6, 0))
         self.page_reason.grid_remove()
-        Hairline(page).grid(row=2, column=0, sticky="ew", padx=22, pady=(0, 10))
+        Hairline(page).grid(row=2, column=0, sticky="ew", padx=DETAIL_PAD, pady=(0, BUSY_GAP))
         self.page_body = tk.Text(
             page,
             bg=SURFACE,
             fg=MUTED,
-            font=font_cjk(10),
+            font=font_cjk(TYPE_BODY),
             relief="flat",
             wrap="word",
-            padx=22,
+            padx=DETAIL_PAD,
             pady=4,
             highlightthickness=0,
             cursor="arrow",
@@ -298,9 +346,9 @@ class WatchApp:
         self.page_body.configure(state="disabled")
         self.page_tag_ready = False
 
-        Hairline(self.root).pack(fill="x")
-        self.foot = tk.Label(self.root, text="", bg=BG, fg=FAINT, font=font_cjk(9), anchor="w")
-        self.foot.pack(fill="x", padx=28, pady=(8, 14))
+        Hairline(self.root).pack(fill="x", padx=PAGE_PAD)
+        self.foot = tk.Label(self.root, text="", bg=BG, fg=FAINT, font=font_cjk(TYPE_CAPTION), anchor="w")
+        self.foot.pack(fill="x", padx=PAGE_PAD, pady=FOOT_Y)
 
     def _on_list_configure(self, event) -> None:
         size = (event.width, event.height)
@@ -382,6 +430,18 @@ class WatchApp:
         if 0 <= row < len(parse.PLANTS):
             self._select(row)
 
+    def _on_list_motion(self, event) -> None:
+        row = int(event.y // max(self._row_h, 1))
+        hover = row if 0 <= row < len(parse.PLANTS) else -1
+        if hover != self._hover:
+            self._hover = hover
+            self._paint_list()
+
+    def _on_list_leave(self, _event=None) -> None:
+        if self._hover != -1:
+            self._hover = -1
+            self._paint_list()
+
     def _pump(self) -> None:
         if not self.root.winfo_exists():
             return
@@ -453,10 +513,13 @@ class WatchApp:
             self.lat_caption.configure(text=f"{kind} 延迟" if kind in ("dxFeed", "Rithmic") else "延迟")
         if src == "live":
             self.chip.configure(text="实时延迟", bg=ACCENT_SOFT, fg=ACCENT)
+            self.chip_box.configure(bg=ACCENT_SOFT)
         elif src == "log":
             self.chip.configure(text="日志记录", bg=SELECT, fg=MUTED)
+            self.chip_box.configure(bg=SELECT)
         else:
             self.chip.configure(text="等待延迟", bg=SELECT, fg=MUTED)
+            self.chip_box.configure(bg=SELECT)
         self.status_word.configure(text=word, fg=color)
         if snap.get("median") is None:
             self.lat_value.configure(text="等待采样", fg=MUTED)
@@ -500,6 +563,7 @@ class WatchApp:
         plants = self.snap["plants"]
         return (
             self.selected,
+            self._hover,
             self._last_size,
             tuple(
                 (plants[n]["code"], plants[n]["status"], plants[n]["peer"], plants[n]["port"])
@@ -515,20 +579,33 @@ class WatchApp:
         rows = len(parse.PLANTS)
         rh = uistate.row_height(height, self.row, self.row_min, rows)
         self._row_h = rh
-        pad = uistate.scale(18, self.dpi)
+        pad_l = uistate.scale(ROW_PAD_L, self.dpi)
+        pad_r = uistate.scale(ROW_PAD_R, self.dpi)
         plants = self.snap["plants"]
         for index, name in enumerate(parse.PLANTS):
             item = plants[name]
             y = index * rh
-            bg = SELECT if index == self.selected else SURFACE
+            selected = index == self.selected
+            bg = SELECT if selected else SURFACE
             canvas.create_rectangle(0, y, width, y + rh, fill=bg, width=0)
-            canvas.create_text(pad, y + rh * 0.28, text=name, anchor="w", fill=INK, font=font_cjk(12))
+            if selected:
+                # 选中竖条 size.selectBar，隐藏本行底部 Hairline 分隔线
+                canvas.create_rectangle(0, y, SELECT_BAR_W, y + rh, fill=ACCENT, width=0)
+            else:
+                if index == self._hover:
+                    canvas.create_rectangle(0, y, HOVER_BAR_W, y + rh, fill=HAIR, width=0)
+                if index < rows - 1:
+                    canvas.create_line(pad_l, y + rh - 1, width - pad_r, y + rh - 1, fill=LINE, width=1)
+            canvas.create_text(pad_l, y + rh * 0.28, text=name, anchor="w", fill=INK,
+                               font=font_cjk(TYPE_ROW_NAME, "bold" if selected else "normal"))
             peer = item["peer"]
             port = item["port"]
             sub = f"{peer}:{port}" if peer else "—"
-            canvas.create_text(pad, y + rh * 0.63, text=sub, anchor="w", fill=MUTED, font=font_mono(9))
+            canvas.create_text(pad_l, y + rh * 0.63, text=sub, anchor="w", fill=MUTED,
+                               font=font_mono(TYPE_MONO))
             tone = UPDATE if item["code"] in parse.BAD else OK if item["code"] == "LoginComplete" else MUTED
-            canvas.create_text(width - pad, y + rh * 0.44, text=item["status"], anchor="e", fill=tone, font=font_cjk(10))
+            canvas.create_text(width - pad_r, y + rh * 0.44, text=item["status"], anchor="e",
+                               fill=tone, font=font_cjk(TYPE_CAPTION))
         canvas.configure(scrollregion=(0, 0, width, height), confine=True)
         canvas.yview_moveto(0)
         canvas.xview_moveto(0)
@@ -605,8 +682,8 @@ class WatchApp:
         text.configure(state="normal")
         try:
             if not self.page_tag_ready:
-                text.tag_configure("k", foreground=FAINT, font=font_cjk(9))
-                text.tag_configure("q", foreground=MUTED, font=font_cjk(10), spacing3=8)
+                text.tag_configure("k", foreground=FAINT, font=font_cjk(TYPE_CAPTION))
+                text.tag_configure("q", foreground=MUTED, font=font_cjk(TYPE_BODY), spacing3=8)
                 self.page_tag_ready = True
             changed = page_changes(old, lines)
             if changed is None:

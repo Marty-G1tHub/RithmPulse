@@ -15,17 +15,40 @@ import dxfeedtest
 import nodetest
 import rithmictest
 import uistate
-from theme import ACCENT, ACCENT_SOFT, BG, FAINT, INK, MUTED, OK, SELECT, SURFACE, UPDATE, Hairline, font_cjk, font_mono
+from theme import (
+    ACCENT,
+    ACCENT_SOFT,
+    BG,
+    CONTROL_H,
+    FAINT,
+    INK,
+    LINE,
+    MUTED,
+    OK,
+    PAGE_PAD,
+    SURFACE,
+    TOOL_GAP,
+    TYPE_BODY,
+    TYPE_CAPTION,
+    TYPE_ROW_NAME,
+    TYPE_TITLE,
+    UPDATE,
+    FlatButton,
+    Hairline,
+    font_cjk,
+    font_mono,
+    quiet_scrollbar,
+)
 
 # 统一表头列：ATAS / Rithmic / dxFeed 共用一套渲染
 COLUMNS = ("节点", "地址", "平均 ping", "最小", "最大", "丢包", "TCP", "评分", "")
 READ_ONLY = "只读建议：不会修改 ATAS 的任何设置，换节点 / 网关请在 ATAS 里自己选。"
 MODES = (("atas", "ATAS 节点"), ("rithmic", "Rithmic 网关"), ("dxfeed", "dxFeed"), ("all", "全部"))
 SECTIONS = ("ATAS 节点", "Rithmic 网关", "dxFeed 服务器")
-BODY_FONT = 9
-HEAD_FONT = 9
-NOTE_FONT = 9
-BEST_FONT = 11
+BODY_FONT = TYPE_CAPTION
+HEAD_FONT = TYPE_CAPTION
+NOTE_FONT = TYPE_CAPTION
+BEST_FONT = TYPE_ROW_NAME
 
 
 def default_tools() -> dict:
@@ -89,49 +112,51 @@ class NodeTestWindow:
     def _build(self) -> None:
         win = self.win
         head = tk.Frame(win, bg=BG)
-        head.pack(fill="x", padx=24, pady=(16, 6))
-        tk.Label(head, text="节点测速", bg=BG, fg=INK, font=font_cjk(14)).pack(side="left")
-        self.status = tk.Label(head, text="", bg=BG, fg=MUTED, font=font_cjk(10))
-        self.status.pack(side="right")
-        opts = tk.Frame(win, bg=BG)
-        opts.pack(fill="x", padx=24, pady=(0, 4))
+        head.pack(fill="x", padx=PAGE_PAD, pady=(16, 6))
+        tk.Label(head, text="节点测速", bg=BG, fg=INK, font=font_cjk(TYPE_TITLE, "bold")).pack(side="left")
+        self.status = tk.Label(head, text="", bg=BG, fg=MUTED, font=font_cjk(TYPE_BODY))
+        self.status.pack(side="right", pady=(TOOL_GAP // 2, 0))
+        opts = tk.Frame(win, bg=BG, height=uistate.scale(CONTROL_H, self.dpi))
+        opts.pack(fill="x", padx=PAGE_PAD, pady=(0, 4))
+        opts.pack_propagate(False)
         self.mode_buttons = []
         for value, label in MODES:
             b = tk.Radiobutton(opts, text=label, value=value, variable=self.mode, command=self._mode_changed,
-                               bg=BG, fg=INK, selectcolor=SURFACE, activebackground=BG, font=font_cjk(10),
-                               highlightthickness=0, cursor="hand2")
-            b.pack(side="left", padx=(0, 10))
+                               bg=BG, fg=INK, selectcolor=SURFACE, activebackground=BG, font=font_cjk(TYPE_BODY),
+                               highlightthickness=0, cursor="hand2", activeforeground=INK)
+            b.pack(side="left", padx=(0, 10), fill="y")
             self.mode_buttons.append(b)
         self.rping_box = tk.Checkbutton(opts, text="Rithmic 也 ping", variable=self.rping, bg=BG, fg=MUTED,
-                                        selectcolor=SURFACE, activebackground=BG, font=font_cjk(NOTE_FONT),
+                                        selectcolor=SURFACE, activebackground=BG, activeforeground=MUTED, font=font_cjk(NOTE_FONT),
                                         highlightthickness=0)
-        self.rping_box.pack(side="left", padx=(14, 0))
+        self.rping_box.pack(side="left", padx=(14, 0), fill="y")
         self.rfull_box = tk.Checkbutton(opts, text="测全部地址", variable=self.rfull, bg=BG, fg=MUTED,
-                                        selectcolor=SURFACE, activebackground=BG, font=font_cjk(NOTE_FONT),
+                                        selectcolor=SURFACE, activebackground=BG, activeforeground=MUTED, font=font_cjk(NOTE_FONT),
                                         highlightthickness=0)
-        self.rfull_box.pack(side="left", padx=(8, 0))
+        self.rfull_box.pack(side="left", padx=(8, 0), fill="y")
         self.show_all_box = tk.Checkbutton(opts, text="显示每个地址", variable=self.show_all,
                                            command=self._paint_table, bg=BG, fg=MUTED, selectcolor=SURFACE,
                                            activebackground=BG, font=font_cjk(NOTE_FONT), highlightthickness=0)
-        self.show_all_box.pack(side="left", padx=(8, 0))
-        self.params = tk.Label(win, text="", bg=BG, fg=FAINT, font=font_cjk(NOTE_FONT), anchor="w", justify="left")
-        self.params.pack(fill="x", padx=24)
-        Hairline(win).pack(fill="x", pady=(8, 0))
+        self.show_all_box.pack(side="left", padx=(8, 0), fill="y")
+        self.params = tk.Label(win, text="", bg=BG, fg=FAINT, font=font_cjk(NOTE_FONT), anchor="w", justify="left",
+                               wraplength=uistate.scale(900 - PAGE_PAD * 2, self.dpi))
+        self.params.pack(fill="x", padx=PAGE_PAD)
+        Hairline(win).pack(fill="x", padx=PAGE_PAD, pady=(8, 0))
 
         foot = tk.Frame(win, bg=BG)
-        foot.pack(side="bottom", fill="x", padx=24, pady=(6, 14))
-        self.close_btn = tk.Button(foot, text="关闭", command=self.close, relief="flat", bg=SELECT, fg=INK,
-                                   font=font_cjk(10), padx=14, cursor="hand2")
+        foot.pack(side="bottom", fill="x", padx=PAGE_PAD, pady=(6, 14))
+        control_h = uistate.scale(CONTROL_H, self.dpi)
+        self.close_btn = FlatButton(foot, "关闭", command=self.close, fixed_h=control_h)
         self.close_btn.pack(side="right")
-        self.rerun = tk.Button(foot, text="重新测速", command=self.start, relief="flat", bg=ACCENT_SOFT, fg=ACCENT,
-                               font=font_cjk(10), padx=14, cursor="hand2")
-        self.rerun.pack(side="right", padx=(0, 10))
-        tk.Label(foot, text=READ_ONLY, bg=BG, fg=FAINT, font=font_cjk(8),
-                 anchor="w", justify="left").pack(side="left")
+        # 一屏只有一个实心 accent 按钮：重新测速是本窗主操作
+        self.rerun = FlatButton(foot, "重新测速", command=self.start, accent=True, fixed_h=control_h)
+        self.rerun.pack(side="right", padx=(0, TOOL_GAP))
+        tk.Label(foot, text=READ_ONLY, bg=BG, fg=FAINT, font=font_cjk(TYPE_CAPTION),
+                 anchor="w", justify="left").pack(side="left", pady=(TOOL_GAP, 0))
 
         wrap = uistate.scale(840, self.dpi)
         self.summary = tk.Frame(win, bg=BG)
-        self.summary.pack(side="bottom", fill="x", padx=24, pady=(4, 0))
+        self.summary.pack(side="bottom", fill="x", padx=PAGE_PAD, pady=(4, 0))
         self.best = tk.Label(self.summary, text="", bg=BG, fg=ACCENT, font=font_cjk(BEST_FONT), anchor="w",
                              justify="left", wraplength=wrap)
         self.best.pack(fill="x")
@@ -143,9 +168,10 @@ class NodeTestWindow:
         self.notes.pack(fill="x", pady=(4, 0))
 
         # 结果区：可滚动的共用表格（ATAS / Rithmic / dxFeed 同一套单元格）
-        self.scroll = tk.Frame(win, bg=SURFACE)
-        self.scroll.pack(fill="both", expand=True, padx=24, pady=(10, 6))
-        self.vbar = tk.Scrollbar(self.scroll, orient="vertical")
+        self.scroll = tk.Frame(win, bg=SURFACE, highlightthickness=1, highlightbackground=LINE,
+                               highlightcolor=LINE)
+        self.scroll.pack(fill="both", expand=True, padx=PAGE_PAD, pady=(10, 6))
+        self.vbar = quiet_scrollbar(self.scroll)
         self.vbar.pack(side="right", fill="y")
         self.canvas = tk.Canvas(self.scroll, bg=SURFACE, highlightthickness=0, bd=0,
                                 yscrollcommand=self.vbar.set)
