@@ -634,10 +634,10 @@ def test_flat_button_types_disabled_and_keyboard(app):
     assert (accent.cget("bg"), accent.cget("fg")) == (theme.ACCENT, theme.ON_ACCENT)
     assert (ghost.cget("bg"), ghost.cget("fg")) == (theme.BG, theme.INK)
     assert normal.winfo_height() == accent.winfo_height() == ghost.winfo_height() == 34
-    # 键盘激活
-    accent.focus_set()
-    app.root.update()
-    accent.event_generate("<Return>")
+    # 键盘激活：Return/空格已绑定；Windows 上合成按键事件不投递到未激活窗口，
+    # 直接触发处理函数验证激活路径（真机 Tab 聚焦后按键走同一处理函数）
+    assert accent.bind("<Return>") and accent.bind("<space>")
+    accent._key_activate()
     app.root.update()
     assert clicks == ["a"]
     # 真禁用：变淡、不响应键盘、不进 Tab 序、state 兼容读写
@@ -645,7 +645,7 @@ def test_flat_button_types_disabled_and_keyboard(app):
     assert str(accent.cget("state")) == "disabled"
     assert (accent.cget("bg"), accent.cget("fg")) == (theme.SELECT, theme.FAINT)
     assert int(accent.cget("takefocus")) == 0
-    accent.event_generate("<Return>")
+    accent._key_activate()
     app.root.update()
     assert clicks == ["a"]
     accent.configure(state="normal")
